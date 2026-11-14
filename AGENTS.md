@@ -1,3 +1,85 @@
+# Fork `dev` branch notes
+
+This section is **dev-branch only**: it must never be committed to `main` or to any branch opened as a PR to `babarot/gh-infra`. Everything after it is upstream's own `AGENTS.md`, kept unchanged.
+
+## Fork workflow
+
+Two remotes:
+- `origin` → `wpfleger96/gh-infra` (personal fork)
+- `upstream` → `babarot/gh-infra` (canonical)
+
+Every fix or feature follows this pattern:
+
+1. Create a worktree from `upstream/main` (not `dev`):
+   ```
+   git worktree add .worktrees/<sanitized-branch> -b wpfleger96/<type>/<slug> upstream/main
+   ```
+2. Implement and commit in the worktree.
+3. Push to the fork and open a PR: `wpfleger96:<branch>` → `babarot/gh-infra:main`.
+4. **Also merge into `dev`** so the change is available for dogfooding immediately:
+   ```
+   git checkout dev
+   git merge wpfleger96/<type>/<slug> --no-ff -m "chore: merge <slug> into dev"
+   git push origin dev
+   ```
+
+All four CI workflows in `wpfleger96/github-config` build gh-infra from the `dev` commit SHA pinned in that repo's `.gh-infra-ref`. After every push to `dev` (and especially after a rebuild/force-push), bump `.gh-infra-ref` to the new `dev` HEAD. Before force-pushing a rebuild, tag and push the old `dev` (`dev-backup-<date>`) so the SHA still pinned in `.gh-infra-ref` stays fetchable.
+
+## Stacking PRs
+
+When a fix targets code that only exists in an open upstream PR (not yet in `upstream/main`), base the fix branch on that PR's branch instead of `upstream/main`:
+
+```
+git worktree add .worktrees/<sanitized-branch> -b wpfleger96/fix/<slug> <base-branch>
+```
+
+Still open the upstream PR targeting `babarot/gh-infra:main`. GitHub recomputes the diff dynamically: once the base PR merges, the stacked PR's diff shrinks to just the new changes. Note the stacking relationship in both PR descriptions (`Stacked on #N`).
+
+## What `dev` carries
+
+Open upstream PRs merged into `dev` (update as PRs merge):
+- #321 secret scanning: `security.secret_scanning` / `security.secret_scanning_push_protection`, read from and PATCHed through the repository's `security_and_analysis`
+
+Merged upstream (no longer carried separately on `dev`):
+- #164 commit message templates (released in v0.16.0)
+- #203 FileSet changes matched by their FileSet, and #210 `actions.enabled: false` sends only `enabled` (released in v0.15.2)
+- #161 `plan --diff` and #167 executable file mode
+- #152, #158 (released in v0.13.1)
+- #159 silent-accept detection, #163 retry on HEAD conflict, #170 `${ENV_*}` secret resolution, #176 `allow_auto_merge` through `merge_strategy` overrides, and #177/#178 (upstream's re-landing of the closed #169), all released in v0.14.0
+
+Not carried:
+- #160 `when:` clause / `conditional_spec` was closed by the maintainer. `dev` no longer has it; github-config uses separate public and private RepositorySet files instead.
+
+## Rebuilding dev
+
+`dev` = `upstream/main` + every open PR branch merged in with `--no-ff` + this section prepended to upstream's `AGENTS.md`. When upstream merges PRs, rebuild `dev` from `upstream/main` rather than keeping pre-review copies of merged work on `dev`:
+
+```
+git tag dev-backup-<date> origin/dev && git push origin dev-backup-<date>
+git -C .worktrees/dev checkout -B dev upstream/main
+git merge --no-ff -m "chore: merge <slug> into dev" <branch>   # per open PR, stack order
+# AGENTS.md: put this section (from the backup) back above upstream's current AGENTS.md, update it, commit
+git push --force-with-lease=dev:<old dev SHA> origin dev
+```
+
+Rebase open PR branches onto `upstream/main` first so `dev` merges resolve against current upstream code. `rerere` is enabled, so a rebase may silently reuse a resolution recorded against an older `dev`; diff every "Resolved ... using previous resolution" file against the original commit before continuing. After the merges, run the `mise.toml` `test` and `lint` tasks (`mise run test`, `mise run lint`; without mise, run the commands in those tasks directly), then force-push to `origin/dev` and bump `.gh-infra-ref` in github-config.
+
+## Key code notes
+
+- **`applyToRepo`** (`internal/fileset/gitapi.go`): checks `isNoopCommit` first, picks `commitViaGraphQL` or `commitViaGitDataAPI` as a `commitFunc` (`needsGitDataAPI` is true only when a change has `ModeChanged()`), renders the commit message, creates the PR branch for `via: pull_request`, then retries only the commit on HEAD conflicts (`maxCommitRetries`), and opens the PR after the loop.
+- **`isHeadConflict`**: matches the GraphQL `Expected branch to point to ... but it did not` error and the Git Data API ref update's `Update is not a fast forward`.
+- **Commit messages**: `resolveCommitMessage` (`internal/fileset/apply.go`) renders the template; `commitViaGraphQL` splits the result into headline and body, `commitViaGitDataAPI` sends the full message as is.
+
+## No commit trailers
+
+Git is already configured with the maintainer's identity. Do NOT add `Co-authored-by` or `Signed-off-by` trailers to commits in this repo.
+
+## Worktree naming
+
+Branch `wpfleger96/feat/executable-files` → worktree `.worktrees/wpfleger96-feat-executable-files` (replace `/`, `\`, `:` with `-`).
+
+---
+
 # AGENTS.md
 
 ## Design Principles
