@@ -57,6 +57,10 @@ type fakeState struct {
 	SecretScanningPushProtection bool
 	NoSecretScanning             bool
 	NotAdmin                     bool
+	// AppToken is a token with the Administration permission whose
+	// permissions.admin GitHub reports as false: a GitHub App installation
+	// token.
+	AppToken bool
 
 	Actions         fakeActions
 	Workflow        fakeWorkflow
@@ -64,6 +68,9 @@ type fakeState struct {
 	// ForkPRApproval is stored even for a private repository; GitHub does
 	// not report it there.
 	ForkPRApproval string
+	// ForkPRWorkflows are the fork PR workflow settings, which GitHub has for
+	// a repository that is not public only.
+	ForkPRWorkflows fakeForkPRWorkflows
 
 	Labels     []fakeLabel
 	Secrets    map[string]string // name -> value; GitHub returns names only
@@ -121,6 +128,13 @@ type fakeActions struct {
 type fakeWorkflow struct {
 	DefaultWorkflowPermissions   string `json:"default_workflow_permissions"`
 	CanApprovePullRequestReviews bool   `json:"can_approve_pull_request_reviews"`
+}
+
+type fakeForkPRWorkflows struct {
+	Run             bool `json:"run_workflows_from_fork_pull_requests"`
+	SendWriteTokens bool `json:"send_write_tokens_to_workflows"`
+	SendSecrets     bool `json:"send_secrets_and_variables"`
+	RequireApproval bool `json:"require_approval_for_fork_pr_workflows"`
 }
 
 type fakeSelectedActions struct {
@@ -484,8 +498,9 @@ func (f *fakeGitHub) api(body []byte, args []string) ([]byte, bool, error) {
 		})
 	case sub == "vulnerability-alerts":
 		if method == "GET" {
-			// 204 when enabled, 404 when disabled.
-			if !f.s.VulnerabilityAlerts {
+			// 204 when enabled; 404 when disabled, and for a token that is
+			// not an admin's too (observed).
+			if f.s.NotAdmin || !f.s.VulnerabilityAlerts {
 				return nil, false, fakeStatus(gh.ErrNotFound, "vulnerability alerts are disabled")
 			}
 			return nil, false, nil
@@ -576,7 +591,7 @@ func (f *fakeGitHub) apiRepo(method string, body []byte, rest []string) ([]byte,
 	case "GET":
 		jq, _ := fakeFlag(rest, "--jq")
 		if jq == "{admin: .permissions.admin, security_and_analysis}" {
-			return mustJSON(map[string]any{"admin": !f.s.NotAdmin, "security_and_analysis": f.securityAndAnalysis()}), false, nil
+			return mustJSON(map[string]any{"admin": !f.s.NotAdmin && !f.s.AppToken, "security_and_analysis": f.securityAndAnalysis()}), false, nil
 		}
 		all := mustJSONMap(*r)
 		var keys []string
@@ -737,6 +752,10 @@ func (f *fakeGitHub) apiActions(sub, method string, body []byte) ([]byte, bool, 
 	case "":
 		switch method {
 		case "GET":
+			// Only an admin can read it: 403 for any other token (observed).
+			if f.s.NotAdmin {
+				return nil, false, fakeStatus(gh.ErrForbidden, "Resource not accessible by integration")
+			}
 			out := map[string]any{"enabled": f.s.Actions.Enabled}
 			// GitHub does not report allowed_actions while Actions is disabled.
 			if f.s.Actions.Enabled {
@@ -799,6 +818,43 @@ func (f *fakeGitHub) apiActions(sub, method string, body []byte) ([]byte, bool, 
 				return nil, false, errUnknown
 			}
 			f.s.SelectedActions = p
+			return nil, true, nil
+		}
+	case "/fork-pr-workflows-private-repos":
+		if f.s.Repo.Visibility == "public" {
+			return nil, false, fakeStatus(gh.ErrValidation, "Fork PR workflow settings is not allowed for public repositories.")
+		}
+		switch method {
+		case "GET":
+			return mustJSON(f.s.ForkPRWorkflows), false, nil
+		case "PUT":
+			var p map[string]bool
+			if err := json.Unmarshal(body, &p); err != nil {
+				return nil, false, errUnknown
+			}
+			// Observed: run_workflows_from_fork_pull_requests is required,
+			// the other keys are optional and a key left out keeps its value.
+			run, ok := p["run_workflows_from_fork_pull_requests"]
+			if !ok {
+				return nil, false, fakeStatus(gh.ErrValidation, "object is missing required key: run_workflows_from_fork_pull_requests")
+			}
+			next := f.s.ForkPRWorkflows
+			next.Run = run
+			if v, ok := p["send_write_tokens_to_workflows"]; ok {
+				next.SendWriteTokens = v
+			}
+			if v, ok := p["send_secrets_and_variables"]; ok {
+				next.SendSecrets = v
+			}
+			if v, ok := p["require_approval_for_fork_pr_workflows"]; ok {
+				next.RequireApproval = v
+			}
+			// Observed: while it is false GitHub answers 204 and saves the
+			// other three as false.
+			if !next.Run {
+				next = fakeForkPRWorkflows{}
+			}
+			f.s.ForkPRWorkflows = next
 			return nil, true, nil
 		}
 	case "/fork-pr-contributor-approval":
@@ -868,6 +924,11 @@ func (f *fakeGitHub) labelCmd(args []string) ([]byte, bool, error) {
 	case "list":
 		if j, _ := fakeFlag(args, "--json"); j != "name,color,description" {
 			return nil, false, errUnknown
+		}
+		// gh prints nothing, not [], when there are no labels
+		// (https://github.com/cli/cli/issues/15066).
+		if len(f.s.Labels) == 0 {
+			return nil, false, nil
 		}
 		return mustJSON(f.s.Labels), false, nil
 	case "create":

@@ -937,3 +937,79 @@ func TestParseResultValidate_PRBranches(t *testing.T) {
 		})
 	}
 }
+
+func TestParseResultValidate_PRBranchLength(t *testing.T) {
+	repos := func(n int) []string {
+		names := make([]string, n)
+		for i := range names {
+			names[i] = fmt.Sprintf("repository-%03d", i)
+		}
+		return names
+	}
+	// "gh-infra/sync-org-" is 18 bytes and each name plus its "+" is 15.
+	long := repos(20)
+	tests := []struct {
+		name    string
+		doc     string
+		wantErr bool
+	}{
+		{"default branch over the limit", fileSetDoc("", long, "via: pull_request"), true},
+		{"explicit branch over the limit", fileSetDoc("", long, "via: pull_request", "branch: "+strings.Repeat("a", 245)), true},
+		{"explicit branch at the limit", fileSetDoc("", long, "via: pull_request", "branch: "+strings.Repeat("a", 244)), false},
+		{"metadata.name shortens the default", fileSetDoc("ci", long, "via: pull_request"), false},
+		{"push ignores the branch", fileSetDoc("", long, "via: push"), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "files.yaml")
+			if err := os.WriteFile(path, []byte(tt.doc), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			parsed, err := ParseAll(path, fileOpts())
+			if err != nil {
+				t.Fatalf("ParseAll: %v", err)
+			}
+			err = parsed.Validate()
+			if tt.wantErr != (err != nil) {
+				t.Fatalf("Validate() = %v, wantErr %v", err, tt.wantErr)
+			}
+			if err != nil && !strings.Contains(err.Error(), "244") {
+				t.Errorf("error %q does not name the limit", err)
+			}
+		})
+	}
+}
+
+func TestValidateActions_ForkPRWorkflows(t *testing.T) {
+	yes, no := Ptr(true), Ptr(false)
+	for _, tt := range []struct {
+		name    string
+		spec    RepositorySpec
+		wantErr string
+	}{
+		{"private", RepositorySpec{Visibility: Ptr(VisibilityPrivate), Actions: &Actions{Enabled: yes,
+			ForkPRWorkflows: &ForkPRWorkflows{RunWorkflowsFromForkPullRequests: yes, SendSecretsAndVariables: yes}}}, ""},
+		{"visibility not set", RepositorySpec{Actions: &Actions{Enabled: yes,
+			ForkPRWorkflows: &ForkPRWorkflows{RunWorkflowsFromForkPullRequests: yes}}}, ""},
+		{"public", RepositorySpec{Visibility: Ptr(VisibilityPublic), Actions: &Actions{Enabled: yes,
+			ForkPRWorkflows: &ForkPRWorkflows{RunWorkflowsFromForkPullRequests: yes}}}, "actions.fork_pr_workflows is not supported for public repositories"},
+		{"enabled is required", RepositorySpec{Actions: &Actions{
+			ForkPRWorkflows: &ForkPRWorkflows{RunWorkflowsFromForkPullRequests: yes}}}, "actions.enabled is required"},
+		// GitHub saves the others as false while the first is false.
+		{"others set while run is off", RepositorySpec{Actions: &Actions{Enabled: yes,
+			ForkPRWorkflows: &ForkPRWorkflows{RunWorkflowsFromForkPullRequests: no, SendWriteTokensToWorkflows: yes}}}, "cannot be true while run_workflows_from_fork_pull_requests is false"},
+		{"all off", RepositorySpec{Actions: &Actions{Enabled: yes,
+			ForkPRWorkflows: &ForkPRWorkflows{RunWorkflowsFromForkPullRequests: no, SendWriteTokensToWorkflows: no, SendSecretsAndVariables: no, RequireApprovalForForkPRWorkflows: no}}}, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			repo := &Repository{APIVersion: APIVersion, Kind: KindRepository, Metadata: RepositoryMetadata{Owner: "org", Name: "repo"}, Spec: tt.spec}
+			err := repo.Validate()
+			switch {
+			case tt.wantErr == "" && err != nil:
+				t.Errorf("unexpected error: %v", err)
+			case tt.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tt.wantErr)):
+				t.Errorf("error = %v, want one containing %q", err, tt.wantErr)
+			}
+		})
+	}
+}

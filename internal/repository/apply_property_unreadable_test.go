@@ -57,6 +57,7 @@ func TestPlanUnreadableManagedSettings(t *testing.T) {
 		workflowCmd   = "api repos/o/r/actions/permissions/workflow"
 		selectedCmd   = "api repos/o/r/actions/permissions/selected-actions"
 		forkPRCmd     = "api repos/o/r/actions/permissions/fork-pr-contributor-approval"
+		forkWFCmd     = "api repos/o/r/actions/permissions/fork-pr-workflows-private-repos"
 		repoCmd       = "api repos/o/r --jq {squash_merge_commit_title,squash_merge_commit_message,merge_commit_title,merge_commit_message,allow_auto_merge,has_pull_requests,pull_request_creation_policy}"
 		immutableCmd  = "api repos/o/r/immutable-releases"
 		alertsCmd     = "api repos/o/r/vulnerability-alerts"
@@ -64,6 +65,7 @@ func TestPlanUnreadableManagedSettings(t *testing.T) {
 	)
 	notFound := fakeStatus(gh.ErrNotFound, "Not Found")
 	invalid := fakeStatus(gh.ErrValidation, "Validation Failed")
+	forbidden := fakeStatus(gh.ErrForbidden, "Resource not accessible by personal access token")
 	garbage := []byte("not json")
 	authoritative := &manifest.RepositoryReconcile{
 		Labels:   manifest.Ptr(manifest.CollectionReconcileAuthoritative),
@@ -82,6 +84,7 @@ func TestPlanUnreadableManagedSettings(t *testing.T) {
 		err     error
 		out     []byte // with no err: the response, garbage when nil
 		wantErr bool
+		state   func(*fakeState) // changes the fake's state before the fetch
 	}{
 		{name: "secrets 404", spec: manifest.RepositorySpec{Secrets: []manifest.Secret{{Name: "TOKEN", Value: "x"}}}, cmd: secretsCmd, err: notFound, wantErr: true},
 		{name: "secrets 422", spec: manifest.RepositorySpec{Secrets: []manifest.Secret{{Name: "TOKEN", Value: "x"}}}, cmd: secretsCmd, err: invalid, wantErr: true},
@@ -111,7 +114,17 @@ func TestPlanUnreadableManagedSettings(t *testing.T) {
 		// fork_pr_approval without visibility could not apply it there.
 		{name: "fork PR approval 422", spec: manifest.RepositorySpec{Actions: enabled(manifest.Actions{ForkPRApproval: manifest.Ptr("first_time_contributors")})}, cmd: forkPRCmd, err: invalid, wantErr: true},
 		{name: "fork PR approval 404", spec: manifest.RepositorySpec{Actions: enabled(manifest.Actions{ForkPRApproval: manifest.Ptr("first_time_contributors")})}, cmd: forkPRCmd, err: notFound, wantErr: true},
-		{name: "fork PR approval 422, made public", spec: manifest.RepositorySpec{Visibility: manifest.Ptr("public"), Actions: enabled(manifest.Actions{ForkPRApproval: manifest.Ptr("first_time_contributors")})}, cmd: forkPRCmd, err: invalid},
+		{name: "fork PR approval 422, made public", spec: manifest.RepositorySpec{Visibility: manifest.Ptr("public"), Actions: enabled(manifest.Actions{ForkPRApproval: manifest.Ptr("first_time_contributors")})}, cmd: forkPRCmd, err: invalid, state: privateRepo},
+		// A 422 says the repository does not have it only when it is
+		// private now: one that is public already says it cannot be read.
+		{name: "fork PR approval 422, public already", spec: manifest.RepositorySpec{Visibility: manifest.Ptr("public"), Actions: enabled(manifest.Actions{ForkPRApproval: manifest.Ptr("first_time_contributors")})}, cmd: forkPRCmd, err: invalid, wantErr: true},
+		// GitHub answers 422 on a public repository, which does not have
+		// fork_pr_workflows.
+		{name: "fork PR workflows 403", spec: manifest.RepositorySpec{Visibility: manifest.Ptr("private"), Actions: enabled(manifest.Actions{ForkPRWorkflows: &manifest.ForkPRWorkflows{RunWorkflowsFromForkPullRequests: manifest.Ptr(true)}})}, cmd: forkWFCmd, err: forbidden, wantErr: true},
+		{name: "fork PR workflows unparsable", spec: manifest.RepositorySpec{Visibility: manifest.Ptr("private"), Actions: enabled(manifest.Actions{ForkPRWorkflows: &manifest.ForkPRWorkflows{RunWorkflowsFromForkPullRequests: manifest.Ptr(true)}})}, cmd: forkWFCmd, wantErr: true},
+		{name: "fork PR workflows 422, public", spec: manifest.RepositorySpec{Actions: enabled(manifest.Actions{ForkPRWorkflows: &manifest.ForkPRWorkflows{RunWorkflowsFromForkPullRequests: manifest.Ptr(true)}})}, cmd: forkWFCmd, err: invalid, wantErr: true},
+		{name: "fork PR workflows 422, made private", spec: manifest.RepositorySpec{Visibility: manifest.Ptr("private"), Actions: enabled(manifest.Actions{ForkPRWorkflows: &manifest.ForkPRWorkflows{RunWorkflowsFromForkPullRequests: manifest.Ptr(true)}})}, cmd: forkWFCmd, err: invalid},
+		{name: "fork PR workflows 422, private already", spec: manifest.RepositorySpec{Visibility: manifest.Ptr("private"), Actions: enabled(manifest.Actions{ForkPRWorkflows: &manifest.ForkPRWorkflows{RunWorkflowsFromForkPullRequests: manifest.Ptr(true)}})}, cmd: forkWFCmd, err: invalid, state: privateRepo, wantErr: true},
 		// A single setting that cannot be read is not compared at its
 		// default: a 404 (GHES without the feature) could not be applied.
 		{name: "release immutability 404", spec: manifest.RepositorySpec{ReleaseImmutability: manifest.Ptr(true)}, cmd: immutableCmd, err: notFound, wantErr: true},
@@ -138,7 +151,11 @@ func TestPlanUnreadableManagedSettings(t *testing.T) {
 		{name: "fork PR approval 422, not set", spec: manifest.RepositorySpec{Actions: enabled(manifest.Actions{})}, cmd: forkPRCmd, err: invalid},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			runner := &unreadableRunner{Runner: newFakeGitHub("o", "r", propState()), cmd: tt.cmd, err: tt.err, out: tt.out}
+			s := propState()
+			if tt.state != nil {
+				tt.state(&s)
+			}
+			runner := &unreadableRunner{Runner: newFakeGitHub("o", "r", s), cmd: tt.cmd, err: tt.err, out: tt.out}
 			if tt.err == nil && tt.out == nil {
 				runner.out = garbage
 			}
@@ -207,9 +224,17 @@ func TestPlanSecretScanningRejected(t *testing.T) {
 		{name: "push protection without secret scanning", state: func(s *fakeState) { s.SecretScanning, s.SecretScanningPushProtection = false, false },
 			spec:    manifest.RepositorySpec{Security: &manifest.Security{SecretScanningPushProtection: manifest.Ptr(true)}},
 			wantErr: "security.secret_scanning_push_protection: true requires security.secret_scanning to be enabled"},
+		// How a new repository starts is not known (an organization's
+		// security configuration may set it): the manifest sets both.
 		{name: "push protection without secret scanning, new repository", missing: true,
 			spec:    manifest.RepositorySpec{Visibility: manifest.Ptr("public"), Security: &manifest.Security{SecretScanningPushProtection: manifest.Ptr(true)}},
 			wantErr: "security.secret_scanning_push_protection: true requires security.secret_scanning to be enabled"},
+		{name: "push protection without secret scanning, new private repository", missing: true,
+			spec:    manifest.RepositorySpec{Visibility: manifest.Ptr("private"), Security: &manifest.Security{SecretScanningPushProtection: manifest.Ptr(true)}},
+			wantErr: "security.secret_scanning_push_protection: true requires security.secret_scanning to be enabled"},
+		{name: "secret scanning disabled under push protection, new repository", missing: true,
+			spec:    manifest.RepositorySpec{Visibility: manifest.Ptr("public"), Security: &manifest.Security{SecretScanning: manifest.Ptr(false)}},
+			wantErr: "security.secret_scanning: false also disables secret_scanning_push_protection on GitHub (set security.secret_scanning_push_protection: false as well)"},
 		{name: "secret scanning disabled under push protection",
 			spec:    manifest.RepositorySpec{Security: &manifest.Security{SecretScanning: manifest.Ptr(false)}},
 			wantErr: "security.secret_scanning: false also disables secret_scanning_push_protection on GitHub (set security.secret_scanning_push_protection: false as well)"},

@@ -845,15 +845,19 @@ func TestFetchActionsSettings(t *testing.T) {
 			"api repos/myorg/myrepo/actions/permissions": []byte(
 				`{"enabled":true,"allowed_actions":"all","sha_pinning_required":true}`,
 			),
-			"api repos/myorg/myrepo/actions/permissions/workflow":                     []byte(`{"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}`),
-			"api repos/myorg/myrepo/actions/permissions/fork-pr-contributor-approval": []byte(`{"approval_policy":"first_time_contributors"}`),
+			"api repos/myorg/myrepo/actions/permissions/workflow":                        []byte(`{"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}`),
+			"api repos/myorg/myrepo/actions/permissions/fork-pr-contributor-approval":    []byte(`{"approval_policy":"first_time_contributors"}`),
+			"api repos/myorg/myrepo/actions/permissions/fork-pr-workflows-private-repos": []byte(`{"run_workflows_from_fork_pull_requests":true,"send_write_tokens_to_workflows":false,"send_secrets_and_variables":true,"require_approval_for_fork_pr_workflows":false}`),
 		},
 	}
 
 	p := NewProcessor(mock, nil)
-	actions, err := p.fetchActionsSettings(context.Background(), "myorg", "myrepo", nil)
+	actions, err := p.fetchActionsSettings(context.Background(), "myorg", "myrepo", "private", nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
+	}
+	if w := actions.ForkPRWorkflows; w == nil || !w.RunWorkflowsFromForkPullRequests || w.SendWriteTokensToWorkflows || !w.SendSecretsAndVariables || w.RequireApprovalForForkPRWorkflows {
+		t.Errorf("ForkPRWorkflows = %+v, want run and send_secrets_and_variables only", w)
 	}
 	if !actions.Enabled {
 		t.Error("expected Enabled = true")
@@ -990,5 +994,56 @@ func TestFormatTimeAgo(t *testing.T) {
 				t.Errorf("formatTimeAgo() = %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestFetchLabels(t *testing.T) {
+	const command = "label list --repo o/r --json name,color,description --limit 1000"
+	for _, strict := range []bool{false, true} {
+		for _, tt := range []struct {
+			name    string
+			output  string
+			err     error
+			want    map[string]*CurrentLabel
+			wantErr bool
+		}{
+			{name: "empty output", want: map[string]*CurrentLabel{}},
+			{name: "empty array", output: "[]", want: map[string]*CurrentLabel{}},
+			{name: "labels", output: `[{"name":"bug","color":"d73a4a","description":"A bug"}]`,
+				want: map[string]*CurrentLabel{"bug": {Name: "bug", Color: "d73a4a", Description: "A bug"}}},
+			{name: "invalid JSON", output: "[", wantErr: true},
+			{name: "command error", err: gh.ErrForbidden, wantErr: true},
+		} {
+			t.Run(fmt.Sprintf("%s/strict=%t", tt.name, strict), func(t *testing.T) {
+				mock := &gh.MockRunner{
+					Strict:    true,
+					Responses: map[string][]byte{command: []byte(tt.output)},
+				}
+				if tt.err != nil {
+					mock.Errors = map[string]error{command: tt.err}
+				}
+				labels, err := NewProcessor(mock, nil).fetchLabels(context.Background(), "o", "r", strict)
+				if tt.wantErr {
+					if err == nil {
+						t.Fatal("expected an error")
+					}
+					if labels != nil {
+						t.Errorf("unread labels = %v, want nil", labels)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if labels == nil || len(labels) != len(tt.want) {
+					t.Fatalf("labels = %v, want a non-nil map with %d entries", labels, len(tt.want))
+				}
+				for name, want := range tt.want {
+					if got := labels[name]; got == nil || *got != *want {
+						t.Errorf("labels[%q] = %+v, want %+v", name, got, want)
+					}
+				}
+			})
+		}
 	}
 }

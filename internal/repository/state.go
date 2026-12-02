@@ -174,7 +174,7 @@ func (p *Processor) FetchRepository(ctx context.Context, owner, name string, des
 		g.Go(func() error {
 			status("fetching actions...")
 			var err error
-			actions, err = p.fetchActionsSettings(ctx, owner, name, spec)
+			actions, err = p.fetchActionsSettings(ctx, owner, name, repo.Visibility, spec)
 			if err != nil && strict && errors.Is(err, gh.ErrForbidden) {
 				return fetchError(strict, "actions settings", owner, name, err)
 			}
@@ -609,6 +609,12 @@ var errSecurityAndAnalysisUnreadable = errors.New("cannot read security_and_anal
 // is not public leaves out, even for an admin, what it does not offer there.
 // So a field left out is not offered only for an admin on a repository that
 // is not public; otherwise it cannot be read.
+//
+// A GitHub App installation token reports permissions.admin as false even
+// with the Administration permission, so that alone does not tell it from a
+// token without access. For a field left out of a repository that is not
+// public, the token is asked for what only an admin can read
+// (canAdminister).
 func (p *Processor) fetchSecretScanning(ctx context.Context, owner, name, visibility string) (scanning, pushProtection *bool, err error) {
 	out, err := p.runner.Run(ctx,
 		"api", fmt.Sprintf("repos/%s/%s", owner, name),
@@ -626,14 +632,34 @@ func (p *Processor) fetchSecretScanning(ctx context.Context, owner, name, visibi
 	if err := json.Unmarshal(out, &raw); err != nil {
 		return nil, nil, err
 	}
+	notAdmin := fmt.Errorf("%w: GitHub returns it only to repository admins, organization owners and security managers", errSecurityAndAnalysisUnreadable)
+	// admin is asked once, and only for a field that is left out of a
+	// repository that is not public.
+	var asked, admin bool
+	isAdmin := func() (bool, error) {
+		if raw.Admin || asked {
+			return raw.Admin || admin, nil
+		}
+		var err error
+		admin, err = p.canAdminister(ctx, owner, name)
+		asked = err == nil
+		return admin, err
+	}
 	enabled := func(field string) (*bool, error) {
 		f, ok := raw.SecurityAndAnalysis[field]
 		switch {
-		case !ok && !raw.Admin:
-			return nil, fmt.Errorf("%w: GitHub returns it only to repository admins, organization owners and security managers", errSecurityAndAnalysisUnreadable)
+		case !ok && visibility == manifest.VisibilityPublic && !raw.Admin:
+			return nil, notAdmin
 		case !ok && visibility == manifest.VisibilityPublic:
 			return nil, fmt.Errorf("%w: GitHub did not return %s", errSecurityAndAnalysisUnreadable, field)
 		case !ok:
+			admin, err := isAdmin()
+			if err != nil {
+				return nil, err
+			}
+			if !admin {
+				return nil, notAdmin
+			}
 			return nil, nil
 		case f.Status == "enabled" || f.Status == "disabled":
 			return manifest.Ptr(f.Status == "enabled"), nil
@@ -648,6 +674,23 @@ func (p *Processor) fetchSecretScanning(ctx context.Context, owner, name, visibi
 		return nil, nil, err
 	}
 	return scanning, pushProtection, nil
+}
+
+// canAdminister reports whether the token can read what only an admin can:
+// the Actions permissions of the repository, which are 200 for an admin and
+// 403 for a token without access. It stands in for permissions.admin, which a
+// GitHub App installation token always reports as false. Not the
+// vulnerability alerts, which are 404 for a token without access as well as
+// when they are disabled; a 404 here is no admin's either.
+func (p *Processor) canAdminister(ctx context.Context, owner, name string) (bool, error) {
+	_, err := p.runner.Run(ctx, "api", fmt.Sprintf("repos/%s/%s/actions/permissions", owner, name))
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, gh.ErrForbidden), errors.Is(err, gh.ErrNotFound):
+		return false, nil
+	}
+	return false, err
 }
 
 func (p *Processor) fetchBranchProtection(ctx context.Context, owner, name string, strict bool) (map[string]*CurrentBranchProtection, error) {
@@ -1230,6 +1273,12 @@ func (p *Processor) fetchLabels(ctx context.Context, owner, name string, strict 
 		return nil, fetchError(strict, "labels", owner, name, err)
 	}
 
+	// gh label list prints nothing when the repository has no labels
+	// (https://github.com/cli/cli/issues/15066).
+	if len(out) == 0 {
+		return map[string]*CurrentLabel{}, nil
+	}
+
 	var labels []struct {
 		Name        string `json:"name"`
 		Color       string `json:"color"`
@@ -1380,7 +1429,7 @@ func formatTimeAgo(t time.Time) string {
 	}
 }
 
-// fetchActionsSettings reads the Actions settings from four endpoints. With a
+// fetchActionsSettings reads the Actions settings from five endpoints. With a
 // spec, an endpoint that cannot be read (404, or a response that does not
 // parse) is an error when the spec sets a field it reads: read as its zero
 // value, the field would be planned against a value GitHub does not have;
@@ -1388,7 +1437,13 @@ func formatTimeAgo(t time.Time) string {
 // nil spec) leaves the whole Actions settings unread when an endpoint cannot
 // be read (403, 404, 422, or a response that does not parse): written with
 // zero values, they would replace the manifest's.
-func (p *Processor) fetchActionsSettings(ctx context.Context, owner, name string, spec *manifest.RepositorySpec) (CurrentActions, error) {
+//
+// The fork PR settings are the exception: GitHub has fork PR approval only on
+// a repository that is not private and the fork PR workflows only on one that
+// is not public, and answers 422 for the other. visibility is the one GitHub
+// reports, so only that 422 says the repository does not have the setting;
+// any other 422 or a 404 says it cannot be read.
+func (p *Processor) fetchActionsSettings(ctx context.Context, owner, name, visibility string, spec *manifest.RepositorySpec) (CurrentActions, error) {
 	var managed *manifest.Actions
 	if spec != nil {
 		managed = spec.Actions
@@ -1501,13 +1556,16 @@ func (p *Processor) fetchActionsSettings(ctx context.Context, owner, name string
 	if err != nil && !missing(err) && !errors.Is(err, gh.ErrValidation) {
 		return result, fmt.Errorf("fetch actions fork-pr-approval for %s/%s: %w", owner, name, err)
 	}
-	// For import, a 404 or 422 says the repository does not have the
-	// setting (a private one does not), so it is left empty, not unread.
-	notAvailable := spec == nil && (errors.Is(err, gh.ErrNotFound) || errors.Is(err, gh.ErrValidation))
 	if err != nil {
-		privateNow := errors.Is(err, gh.ErrValidation)
-		if !notAvailable {
-			if err := unreadable("fork-pr-approval", setsForkPR && (!privateNow || !madeNotPrivate), err); err != nil {
+		switch notAvailable := errors.Is(err, gh.ErrValidation) && visibility == manifest.VisibilityPrivate; {
+		case notAvailable && spec == nil:
+			// Import: the repository does not have it, so it is left empty, not unread.
+		case notAvailable:
+			if err := unreadable("fork-pr-approval", setsForkPR && !madeNotPrivate, err); err != nil {
+				return result, err
+			}
+		default:
+			if err := unreadable("fork-pr-approval", setsForkPR, err); err != nil {
 				return result, err
 			}
 		}
@@ -1524,7 +1582,59 @@ func (p *Processor) fetchActionsSettings(ctx context.Context, owner, name string
 		}
 	}
 
+	// 5. Fork PR workflows. GitHub answers 422 on public repositories, which
+	// do not have them, as it does for fork PR approval on private ones. Only
+	// read when the manifest manages them, or for import.
+	if setsForkPRWorkflows := managed != nil && managed.ForkPRWorkflows != nil; spec == nil || setsForkPRWorkflows {
+		madeNotPublic := spec != nil && spec.Visibility != nil && *spec.Visibility != manifest.VisibilityPublic
+		wf, err := p.fetchForkPRWorkflows(ctx, fullName)
+		notAvailable := errors.Is(err, gh.ErrValidation) && visibility == manifest.VisibilityPublic
+		switch {
+		case err == nil:
+			result.ForkPRWorkflows = wf
+		case notAvailable && spec == nil:
+			// Import: the repository does not have them (a public one does not).
+		case notAvailable && madeNotPublic:
+			// The manifest makes the repository private or internal, which
+			// apply does first, so what the public repository has does not matter.
+		case !isParseError(err) && !missing(err) && !errors.Is(err, gh.ErrValidation):
+			return result, fmt.Errorf("fetch actions fork-pr-workflows for %s/%s: %w", owner, name, err)
+		default:
+			if err := unreadable("fork-pr-workflows", setsForkPRWorkflows, err); err != nil {
+				return result, err
+			}
+		}
+	}
+
 	return result, nil
+}
+
+// forkPRWorkflowsEndpoint is where GitHub has the fork PR workflow settings
+// of a private or internal repository; fullName is repos/{owner}/{repo}.
+func forkPRWorkflowsEndpoint(fullName string) string {
+	return fullName + "/actions/permissions/fork-pr-workflows-private-repos"
+}
+
+func (p *Processor) fetchForkPRWorkflows(ctx context.Context, fullName string) (*CurrentForkPRWorkflows, error) {
+	out, err := p.runner.Run(ctx, "api", forkPRWorkflowsEndpoint(fullName))
+	if err != nil {
+		return nil, err
+	}
+	var raw struct {
+		Run             bool `json:"run_workflows_from_fork_pull_requests"`
+		SendWriteTokens bool `json:"send_write_tokens_to_workflows"`
+		SendSecrets     bool `json:"send_secrets_and_variables"`
+		RequireApproval bool `json:"require_approval_for_fork_pr_workflows"`
+	}
+	if err := json.Unmarshal(out, &raw); err != nil {
+		return nil, fmt.Errorf("parse response: %w", err)
+	}
+	return &CurrentForkPRWorkflows{
+		RunWorkflowsFromForkPullRequests:  raw.Run,
+		SendWriteTokensToWorkflows:        raw.SendWriteTokens,
+		SendSecretsAndVariables:           raw.SendSecrets,
+		RequireApprovalForForkPRWorkflows: raw.RequireApproval,
+	}, nil
 }
 
 // unreadError marks a setting import could not read: FetchRepository records
