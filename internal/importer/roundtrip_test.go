@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/goccy/go-yaml"
+	"github.com/babarot/go-yaml/v2"
 
 	"github.com/babarot/gh-infra/internal/manifest"
 	"github.com/babarot/gh-infra/internal/repository"
@@ -94,6 +94,12 @@ func TestRoundTrip_ImportIntoRepository(t *testing.T) {
 			s.Variables = map[string]string{"ENV": "prod"}
 		}},
 		{"environments", withEnvironments},
+		{"autolinks", func(s *repository.CurrentState) {
+			s.Autolinks = map[string]*repository.CurrentAutolink{
+				"JIRA-": {ID: 1, KeyPrefix: "JIRA-", URLTemplate: "https://jira.example/<num>", IsAlphanumeric: true},
+				"GH#":   {ID: 2, KeyPrefix: "GH#", URLTemplate: "https://gh.example/<num>", IsAlphanumeric: false},
+			}
+		}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			current := rtState()

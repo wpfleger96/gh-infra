@@ -11,8 +11,8 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	goyaml "github.com/babarot/go-yaml/v2"
 	"github.com/charmbracelet/x/term"
-	goyaml "github.com/goccy/go-yaml"
 )
 
 // FileItem represents a file-level change for PrintFileChange.
@@ -196,6 +196,9 @@ const (
 	IndentRoot IndentLevel = 0 // 2 spaces  — GroupHeader, Legend, Success, Error
 	IndentItem IndentLevel = 1 // 6 spaces  — SubGroupHeader, top-level changes
 	IndentSub  IndentLevel = 2 // 10 spaces — sub-level changes, file changes
+	// IndentDetail is under a sub-level change: the labels the deletion of
+	// GitHub's default labels deleted.
+	IndentDetail IndentLevel = 3 // 14 spaces
 )
 
 const (
@@ -405,6 +408,10 @@ func (p *StandardPrinter) PrintChangeLine(l ChangeLine) {
 	icon := renderIcon(l.Icon)
 	if l.Arrow {
 		p.line(p.out, "%s%s %s  %s%s %s %s\n", l.Indent, icon, l.Field, Dim.Render(l.Old), strings.Repeat(" ", l.OldPad), Dim.Render(IconArrow), Bold.Render(l.New))
+		return
+	}
+	if l.NoValue {
+		p.line(p.out, "%s%s %s\n", l.Indent, icon, l.Field)
 		return
 	}
 	value := Green

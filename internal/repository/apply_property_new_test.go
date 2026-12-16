@@ -5,13 +5,13 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/babarot/gh-infra/internal/manifest"
 )
 
 // A repository that does not exist yet: every planned change applies, and the
-// next plan shows only what CreateNotes leaves to it (branch protection, and
-// the deletion of default labels under authoritative reconcile).
+// next plan shows only what CreateNotes leaves to it (branch protection).
 func TestApplyPropertiesNewRepository(t *testing.T) {
 	ptr := manifest.Ptr[string]
 	bptr := manifest.Ptr[bool]
@@ -24,6 +24,10 @@ func TestApplyPropertiesNewRepository(t *testing.T) {
 		spec          manifest.RepositorySpec
 		recon         *manifest.RepositoryReconcile
 		defaultLabels []fakeLabel
+		// labelsAfter is how many label commands come before GitHub makes
+		// the default labels; unknownLabelReads, how many label reads after
+		// the create answer 404.
+		labelsAfter, unknownLabelReads int
 		// noSecretScanning: the owner lacks GitHub Secret Protection.
 		noSecretScanning bool
 		// deferred is what the second plan may still show.
@@ -39,8 +43,20 @@ func TestApplyPropertiesNewRepository(t *testing.T) {
 			{Name: "feature", Color: "00ff00", Description: ptr("new thing")}, // not a default: created
 		}}},
 		{name: "labels authoritative", recon: &manifest.RepositoryReconcile{Labels: authoritative},
-			spec:     manifest.RepositorySpec{Labels: []manifest.Label{{Name: "bug", Color: "ff0000"}}},
-			deferred: func(c Change) bool { return c.Resource == manifest.ResourceLabel && c.Type == ChangeDelete }},
+			spec: manifest.RepositorySpec{Labels: []manifest.Label{{Name: "bug", Color: "ff0000"}, {Name: "Documentation", Color: "0075ca"}}}},
+		// No label is created first, so the reads of the deletion are the
+		// first label commands, before GitHub has made the defaults and
+		// while it does not know the repository.
+		{name: "no labels, authoritative, defaults made late", recon: &manifest.RepositoryReconcile{Labels: authoritative},
+			spec: manifest.RepositorySpec{LabelsSet: true}, labelsAfter: 5, unknownLabelReads: 2},
+		// A declared label created before GitHub makes the defaults: GitHub
+		// makes none, and there is nothing to delete.
+		{name: "labels authoritative, declared label before the defaults", recon: &manifest.RepositoryReconcile{Labels: authoritative},
+			spec: manifest.RepositorySpec{Labels: []manifest.Label{{Name: "feature", Color: "00ff00"}}}, labelsAfter: 3},
+		{name: "an organization's default labels, authoritative", defaultLabels: orgLabels, recon: &manifest.RepositoryReconcile{Labels: authoritative},
+			spec: manifest.RepositorySpec{Labels: []manifest.Label{{Name: "bug", Color: "d73a4a"}}}},
+		{name: "an organization without default labels, authoritative", defaultLabels: []fakeLabel{}, recon: &manifest.RepositoryReconcile{Labels: authoritative},
+			spec: manifest.RepositorySpec{Labels: []manifest.Label{{Name: "bug", Color: "d73a4a"}}}},
 		{name: "an organization's default labels", defaultLabels: orgLabels,
 			spec: manifest.RepositorySpec{Labels: []manifest.Label{{Name: "triage", Color: "111111"}, {Name: "bug", Color: "d73a4a"}}}},
 		{name: "milestones", spec: manifest.RepositorySpec{
@@ -62,6 +78,12 @@ func TestApplyPropertiesNewRepository(t *testing.T) {
 				},
 			},
 		}}}},
+		{name: "actions policies", spec: manifest.RepositorySpec{ActionsPolicies: []manifest.ActionsPolicy{
+			{Name: "lock", Enforcement: "active"},
+			{Name: "events", Enforcement: "evaluate",
+				WorkflowPath: &manifest.ActionsPolicyWorkflowPath{Include: []string{".github/workflows/*.yml"}},
+				Rules:        manifest.ActionsPolicyRules{RestrictActionEvents: &manifest.ActionsPolicyEvents{AllowedEvents: []string{"push"}}}},
+		}}},
 		{name: "branch protection waits for a branch",
 			spec: manifest.RepositorySpec{BranchProtection: []manifest.BranchProtection{{Pattern: "main", RequiredReviews: iptr(1)}}},
 			deferred: func(c Change) bool {
@@ -103,62 +125,83 @@ func TestApplyPropertiesNewRepository(t *testing.T) {
 				SendSecretsAndVariables: bptr(false), RequireApprovalForForkPRWorkflows: bptr(false),
 			}},
 		}},
+		{name: "autolinks", spec: manifest.RepositorySpec{Autolinks: []manifest.Autolink{
+			{KeyPrefix: "JIRA-", URLTemplate: "https://jira.example/<num>", IsAlphanumeric: bptr(false)},
+		}}},
+		{name: "autolinks authoritative", recon: &manifest.RepositoryReconcile{Autolinks: authoritative},
+			spec: manifest.RepositorySpec{Autolinks: []manifest.Autolink{{KeyPrefix: "JIRA-", URLTemplate: "https://jira.example/<num>"}}}},
 		{name: "archived", spec: manifest.RepositorySpec{
 			Archived: bptr(true), Labels: []manifest.Label{{Name: "feature", Color: "00ff00"}},
 		}},
 	} {
-		t.Run(tt.name, func(t *testing.T) {
-			ctx := context.Background()
-			labels := tt.defaultLabels
-			if labels == nil {
-				labels = githubDefaultLabels
+		// unknownWrites: GitHub answers the first writes after the create
+		// with 404, which apply retries.
+		for _, unknownWrites := range []int{0, 2} {
+			name := tt.name
+			if unknownWrites > 0 {
+				name += " while GitHub does not know the repository yet"
 			}
-			fake := newMissingFakeGitHub("o", "r", labels)
-			fake.s.Org = propRulesState().Org
-			fake.s.NoSecretScanning = tt.noSecretScanning
-			p := NewProcessor(fake, manifest.NewResolver(fake))
-			repo := &manifest.Repository{
-				Metadata:  manifest.RepositoryMetadata{Owner: "o", Name: "r"},
-				Reconcile: tt.recon,
-				Spec:      tt.spec,
-			}
+			t.Run(name, func(t *testing.T) {
+				ctx := context.Background()
+				labels := tt.defaultLabels
+				if labels == nil {
+					labels = githubDefaultLabels
+				}
+				fake := newMissingFakeGitHub("o", "r", labels)
+				fake.s.Org = propRulesState().Org
+				fake.s.NoSecretScanning = tt.noSecretScanning
+				fake.unknownWrites = unknownWrites
+				fake.defaultLabelsAfter = tt.labelsAfter
+				fake.unknownLabelReads = tt.unknownLabelReads
+				p := NewProcessor(fake, manifest.NewResolver(fake))
+				p.sleep = func(context.Context, time.Duration) error { return nil }
+				repo := &manifest.Repository{
+					Metadata:  manifest.RepositoryMetadata{Owner: "o", Name: "r"},
+					Reconcile: tt.recon,
+					Spec:      tt.spec,
+				}
 
-			changes, targets, err := p.Plan(ctx, []*manifest.Repository{repo}, PlanOptions{}, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(changes) == 0 || !isRepositoryCreate(changes[0]) {
-				t.Fatalf("plan = %s, want the create first", formatChanges(changes))
-			}
-			// An archive goes last, after everything else of the run.
-			var others, archives []Change
-			for _, c := range changes {
-				if IsArchive(c) {
-					archives = append(archives, c)
-				} else {
-					others = append(others, c)
+				changes, targets, err := p.Plan(ctx, []*manifest.Repository{repo}, PlanOptions{}, nil)
+				if err != nil {
+					t.Fatal(err)
 				}
-			}
-			results := append(p.Apply(ctx, others, targets, nil), p.Apply(ctx, archives, targets, nil)...)
-			for _, r := range results {
-				if r.Err != nil {
-					t.Errorf("apply %s %s: %v\nwrites: %s", r.Change.Resource, r.Change.Field, r.Err, strings.Join(fake.writes, "\n  "))
+				if len(changes) == 0 || !isRepositoryCreate(changes[0]) {
+					t.Fatalf("plan = %s, want the create first", formatChanges(changes))
 				}
-			}
+				// An archive goes last, after everything else of the run.
+				var others, archives []Change
+				for _, c := range changes {
+					if IsArchive(c) {
+						archives = append(archives, c)
+					} else {
+						others = append(others, c)
+					}
+				}
+				results := append(p.Apply(ctx, others, targets, nil), p.Apply(ctx, archives, targets, nil)...)
+				for _, r := range results {
+					if r.Err != nil {
+						t.Errorf("apply %s %s: %v\nwrites: %s", r.Change.Resource, r.Change.Field, r.Err, strings.Join(fake.writes, "\n  "))
+					}
+				}
 
-			next, _, err := p.Plan(ctx, []*manifest.Repository{repo}, PlanOptions{}, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, c := range next {
-				if tt.deferred == nil || !tt.deferred(c) {
-					t.Errorf("the next plan shows %s %s %s, which the create should have applied", c.Type, c.Resource, c.Field)
+				next, _, err := p.Plan(ctx, []*manifest.Repository{repo}, PlanOptions{}, nil)
+				if err != nil {
+					t.Fatal(err)
 				}
-			}
-			if tt.deferred != nil && len(next) == 0 {
-				t.Error("the next plan shows nothing, but the create leaves something to it")
-			}
-		})
+				for _, c := range next {
+					if tt.deferred == nil || !tt.deferred(c) {
+						t.Errorf("the next plan shows %s %s %s, which the create should have applied", c.Type, c.Resource, c.Field)
+					}
+				}
+				if tt.deferred != nil && len(next) == 0 {
+					t.Error("the next plan shows nothing, but the create leaves something to it")
+				}
+				// The create is the only write when nothing follows it.
+				if fake.unknownWrites > 0 && len(fake.writes) > 1 {
+					t.Errorf("%d writes were not tried while GitHub did not know the repository", fake.unknownWrites)
+				}
+			})
+		}
 	}
 }
 

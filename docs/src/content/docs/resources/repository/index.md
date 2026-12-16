@@ -5,7 +5,7 @@ sidebar:
   order: 0
 ---
 
-`Repository` manages a **single** GitHub repository — its description, visibility, topics, labels, features, merge strategy, branch protection rules, rulesets, secrets, variables, environments, and Actions settings.
+`Repository` manages a **single** GitHub repository — its description, visibility, topics, labels, features, merge strategy, branch protection rules, rulesets, secrets, variables, environments, Actions settings, Actions policies, and autolinks.
 
 ```yaml title="Example"
 apiVersion: gh-infra/v1
@@ -99,6 +99,8 @@ The combination of `owner` and `name` identifies the target repository (`babarot
 | `variables` | Repository variables — see [Secrets & Variables](./secrets-variables/) |
 | `environments` | Deployment environments: branch policies, reviewers, wait timer, variables and secrets — see [Environments](./environments/) |
 | `actions` | GitHub Actions permissions, SHA pinning, workflow defaults, and fork PR policy — see [Actions](./actions/) |
+| `actions_policies` | Actions policies (workflow execution protections): which events and actors may start a workflow — see [Actions](./actions/#actions-policies) |
+| `autolinks` | Autolink references: a prefix in issues, pull requests and commits that links to an external URL — see [Autolinks](./autolinks/) |
 | `pages` | GitHub Pages: build type, source branch, custom domain, HTTPS — see [Pages](./pages/) |
 
 All fields are optional — declare only what you want to manage. Fields not present in the YAML are left unchanged on GitHub.
@@ -129,9 +131,11 @@ spec:
 | `reconcile.labels` | `additive`, `authoritative` | Controls how `spec.labels` is compared with existing GitHub labels |
 | `reconcile.rulesets` | `additive`, `authoritative` | Controls how `spec.rulesets` is compared with existing GitHub rulesets |
 | `reconcile.branch_protection` | `additive`, `authoritative` | Controls how `spec.branch_protection` is compared with existing classic branch protection rules |
+| `reconcile.actions_policies` | `additive`, `authoritative` | Controls how `spec.actions_policies` is compared with the existing Actions policies of the repository — see [Actions](./actions/#actions-policies) |
+| `reconcile.autolinks` | `additive`, `authoritative` | Controls how `spec.autolinks` is compared with the existing autolinks of the repository — see [Autolinks](./autolinks/) |
 | `reconcile.deployment_branch_policies` | `additive`, `authoritative` | Controls how the `custom_branch_policies` of each environment in `spec.environments` are compared with its patterns on GitHub — see [Environments](./environments/#what-gh-infra-deletes) |
 
-`additive` is the default. `authoritative` deletes remote entries that are not declared in YAML, but only when the corresponding `spec` collection is present. If `spec.rulesets`, `spec.branch_protection`, or `spec.labels` is omitted, that collection is unmanaged even when `reconcile` has a policy for it.
+`additive` is the default. `authoritative` deletes remote entries that are not declared in YAML, but only when the corresponding `spec` collection is present. If `spec.rulesets`, `spec.branch_protection`, `spec.labels`, `spec.actions_policies`, or `spec.autolinks` is omitted, that collection is unmanaged even when `reconcile` has a policy for it.
 
 To delete all labels, rulesets, or branch protection rules, use `authoritative` with an empty list:
 
@@ -142,7 +146,7 @@ spec:
   rulesets: []
 ```
 
-`labels: null`, `labels:`, `rulesets: null`, `rulesets:`, `branch_protection: null`, and `branch_protection:` are invalid. Use an empty list when you mean an empty managed collection.
+`labels: null`, `labels:`, `rulesets: null`, `rulesets:`, `branch_protection: null`, `branch_protection:`, `actions_policies: null`, `actions_policies:`, `autolinks: null`, and `autolinks:` are invalid. Use an empty list when you mean an empty managed collection.
 
 ## When to Use
 
@@ -174,11 +178,11 @@ $ gh infra plan ./repos/
       branch protection for main is applied by a later plan, once the branch exists
 ```
 
-`apply` creates it with `gh repo create`, applying the settings, features, merge strategy, topics, security and Actions settings, and then the rulesets, secrets, variables, labels and milestones the plan shows, in the same run. `archived: true` is applied last.
+`apply` creates it with `gh repo create`, applying the settings, features, merge strategy, topics, security and Actions settings, and then the rulesets, Actions policies, secrets, variables, labels, autolinks and milestones the plan shows, in the same run. `archived: true` is applied last.
 
 A new repository is empty, so these are planned against nothing, with two exceptions:
 
-- **Default labels**: GitHub creates default labels in a new repository (`bug`, `documentation`, and others; an organization can change them). A label with the name of one of them is updated instead of created, so what the manifest leaves out of it, such as its description, stays as GitHub made it. With `reconcile.labels: authoritative`, the default labels the manifest does not declare are deleted by the next `plan` and `apply`.
+- **Default labels**: GitHub creates default labels in a new repository (`bug`, `documentation`, and others; an organization can change them). A label with the name of one of them is updated instead of created, so what the manifest leaves out of it, such as its description, stays as GitHub made it. With `reconcile.labels: authoritative`, the plan shows `- GitHub's default labels not declared here` under the create, and the same `apply` deletes them: GitHub makes them a few seconds after the create, so `apply` reads the labels until the undeclared ones stop changing, deletes them, and lists each one it deleted. When it finds none for 20 seconds (an owner can have no default labels, and the manifest can declare all of them), it deletes nothing. When GitHub is still making them after 20 seconds, it deletes what it found and fails the change, so that `apply` is run again.
 - **Branch protection**: a new repository has no branch to protect. The next `plan` after the branch exists shows the protection, and `apply` adds it. Rulesets do not need a branch and are applied at once.
 - **Environment reviewers**: GitHub drops a reviewer who cannot read the repository, and in a new one only its owner can. Other reviewers are added by a later `plan`, once they have access (see [Environments](./environments/#new-repositories)).
 - **Pages**: a new repository has no commits to build a site from. The next `plan` enables it (see [Pages](./pages/#enabling-a-site)).

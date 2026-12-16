@@ -2,6 +2,8 @@ package repository
 
 import (
 	"context"
+	"maps"
+	"slices"
 	"sort"
 
 	"github.com/babarot/gh-infra/internal/manifest"
@@ -116,6 +118,7 @@ func ToManifest(ctx context.Context, r *CurrentState, resolver *manifest.Resolve
 				RequireCodeOwnerReview:         manifest.Ptr(rs.Rules.PullRequest.RequireCodeOwnerReview),
 				RequireLastPushApproval:        manifest.Ptr(rs.Rules.PullRequest.RequireLastPushApproval),
 				RequiredReviewThreadResolution: manifest.Ptr(rs.Rules.PullRequest.RequiredReviewThreadResolution),
+				AllowedMergeMethods:            rs.Rules.PullRequest.AllowedMergeMethods,
 			}
 		}
 		if rs.Rules.RequiredStatusChecks != nil {
@@ -133,6 +136,8 @@ func ToManifest(ctx context.Context, r *CurrentState, resolver *manifest.Resolve
 		}
 		repo.Spec.Rulesets = append(repo.Spec.Rulesets, mrs)
 	}
+
+	repo.Spec.ActionsPolicies = exportActionsPolicies(ctx, r, resolver)
 
 	varNames := make([]string, 0, len(r.Variables))
 	for name := range r.Variables {
@@ -165,6 +170,16 @@ func ToManifest(ctx context.Context, r *CurrentState, resolver *manifest.Resolve
 			ml.Description = manifest.Ptr(label.Description)
 		}
 		repo.Spec.Labels = append(repo.Spec.Labels, ml)
+	}
+
+	// GitHub's default for is_alphanumeric, true, is left out.
+	for _, prefix := range slices.Sorted(maps.Keys(r.Autolinks)) {
+		a := r.Autolinks[prefix]
+		ma := manifest.Autolink{KeyPrefix: a.KeyPrefix, URLTemplate: a.URLTemplate}
+		if !a.IsAlphanumeric {
+			ma.IsAlphanumeric = manifest.Ptr(false)
+		}
+		repo.Spec.Autolinks = append(repo.Spec.Autolinks, ma)
 	}
 
 	msNames := make([]string, 0, len(r.Milestones))

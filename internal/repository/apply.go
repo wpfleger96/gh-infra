@@ -60,12 +60,16 @@ func (p *Processor) Apply(ctx context.Context, changes []Change, repos []*manife
 				reporter.Step(g.name, StepFailed)
 				continue
 			}
-			reporter.UpdateStatus(g.name, "applying "+applyStatusTarget(c)+"...")
-			cctx := ctx
-			if created {
-				cctx = withNewRepository(ctx)
+			if IsDefaultLabelsDeletion(c) {
+				reporter.UpdateStatus(g.name, "waiting for GitHub's default labels...")
+			} else {
+				reporter.UpdateStatus(g.name, "applying "+applyStatusTarget(c)+"...")
 			}
-			result := p.applyChange(cctx, c, repoMap[c.Name])
+			cctx, cp := ctx, p
+			if created {
+				cctx, cp = withNewRepository(ctx), p.forNewRepository()
+			}
+			result := cp.applyChange(cctx, c, repoMap[c.Name])
 			results = append(results, result)
 			if result.Err != nil {
 				reporter.Step(g.name, StepFailed)
@@ -118,6 +122,8 @@ func applyStatusTarget(c Change) string {
 			return fmt.Sprintf("branch protection %q", key)
 		case manifest.ResourceEnvironment:
 			return fmt.Sprintf("environment %q", key)
+		case manifest.ResourceActionsPolicy:
+			return fmt.Sprintf("actions policy %q", key)
 		}
 	}
 	switch c.Resource {
@@ -125,6 +131,8 @@ func applyStatusTarget(c Change) string {
 		return fmt.Sprintf("label %q", c.Field)
 	case manifest.ResourceMilestone:
 		return fmt.Sprintf("milestone %q", c.Field)
+	case manifest.ResourceAutolink:
+		return fmt.Sprintf("autolink %q", c.Field)
 	case manifest.ResourceSecret:
 		return fmt.Sprintf("secret %q", c.Field)
 	case manifest.ResourceVariable:
@@ -165,6 +173,9 @@ func splitApplyResource(resource string) (name, key string, ok bool) {
 type ApplyResult struct {
 	Change Change
 	Err    error
+	// LabelDeletions are the labels the deletion of GitHub's default labels
+	// deleted or failed to delete (IsDefaultLabelsDeletion), in order.
+	LabelDeletions []LabelDeletion
 }
 
 type rulesetLookup struct {
@@ -196,6 +207,8 @@ func (p *Processor) applyChange(ctx context.Context, c Change, repo *manifest.Re
 	var err error
 
 	switch {
+	case IsDefaultLabelsDeletion(c):
+		return p.deleteDefaultLabels(ctx, c, repo)
 	case isRepositoryCreate(c):
 		err = p.createRepo(ctx, repo)
 	case c.Resource == manifest.ResourceRepository:
@@ -206,6 +219,8 @@ func (p *Processor) applyChange(ctx context.Context, c Change, repo *manifest.Re
 		err = p.applyRuleset(ctx, c, repo)
 	case strings.HasPrefix(c.Resource, manifest.ResourceEnvironment+"["):
 		err = p.applyEnvironment(ctx, c, repo)
+	case strings.HasPrefix(c.Resource, manifest.ResourceActionsPolicy+"["):
+		err = p.applyActionsPolicy(ctx, c, repo)
 	case c.Resource == manifest.ResourceSecret:
 		err = p.applySecret(ctx, c, repo)
 	case c.Resource == manifest.ResourceVariable:
@@ -214,6 +229,8 @@ func (p *Processor) applyChange(ctx context.Context, c Change, repo *manifest.Re
 		err = p.applyLabel(ctx, c, repo)
 	case c.Resource == manifest.ResourceMilestone:
 		err = p.applyMilestone(ctx, c, repo)
+	case c.Resource == manifest.ResourceAutolink:
+		err = p.applyAutolink(ctx, c, repo)
 	case c.Resource == manifest.ResourceActions:
 		err = p.applyActions(ctx, c, repo)
 	case c.Resource == manifest.ResourcePages:
@@ -289,8 +306,9 @@ func (p *Processor) createRepo(ctx context.Context, repo *manifest.Repository) e
 		return notCreatedError{wrapError(err, fullName, "create")}
 	}
 
-	// Apply remaining settings via gh repo edit
-	return p.applyAllSettings(ctx, repo)
+	// GitHub may answer the first writes to the repository it has just
+	// made with 404: forNewRepository retries them.
+	return p.forNewRepository().applyAllSettings(ctx, repo)
 }
 
 func (p *Processor) applyAllSettings(ctx context.Context, repo *manifest.Repository) error {
@@ -1486,15 +1504,15 @@ func wrapError(err error, repo, field string) error {
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, gh.ErrNotFound) {
-		return fmt.Errorf("%s not found", repo)
-	}
 	if errors.Is(err, gh.ErrForbidden) {
 		return fmt.Errorf("no permission to edit %s %s: check token scopes: %w", repo, field, err)
 	}
 	if errors.Is(err, gh.ErrValidation) {
 		return fmt.Errorf("validation failed for %s %s: %w", repo, field, err)
 	}
+	// A 404 falls here too: the repository may exist while a setting of it
+	// does not, or GitHub does not know it yet, so say which setting and
+	// keep GitHub's answer rather than "<repo> not found".
 	return fmt.Errorf("update %s %s: %w", repo, field, err)
 }
 

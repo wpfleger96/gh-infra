@@ -8,10 +8,10 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	goyaml "github.com/goccy/go-yaml"
-	"github.com/goccy/go-yaml/ast"
-	"github.com/goccy/go-yaml/parser"
-	"github.com/goccy/go-yaml/token"
+	goyaml "github.com/babarot/go-yaml/v2"
+	"github.com/babarot/go-yaml/v2/ast"
+	"github.com/babarot/go-yaml/v2/parser"
+	"github.com/babarot/go-yaml/v2/token"
 )
 
 // Set replaces the node at yamlPath in the given document.
@@ -40,7 +40,7 @@ func Set(data []byte, docIndex int, yamlPath string, value any, opts ...goyaml.E
 // The value is replaced in place in the bytes, at the position the parser
 // gives for the node, so the rest of the file stays byte for byte as it was:
 // re-rendering the document (as Set does) would reformat other values, and
-// goccy/go-yaml's ReplaceWithNode corrupts literal block scalars
+// go-yaml's ReplaceWithNode corrupts literal block scalars
 // (https://github.com/goccy/go-yaml/issues/636). An anchor on the value
 // and a comment after it are kept. A value that cannot be located, or
 // written so that it reads back as content, is an error.
@@ -69,7 +69,21 @@ func SetLiteral(data []byte, docIndex int, yamlPath string, content string) ([]b
 		break
 	}
 	text := string(data)
-	start, err := offsetOf(text, node.GetToken().Position)
+	var want string
+	switch n := node.(type) {
+	case *ast.AliasNode:
+		// Writing here would change what every other alias of the anchor
+		// reads too.
+		return nil, fmt.Errorf("yamledit: %q is an alias", yamlPath)
+	case *ast.LiteralNode:
+		want = strings.Trim(n.GetToken().Origin, yamlSpace)
+	default:
+		if _, ok := node.(ast.ScalarNode); !ok {
+			return nil, fmt.Errorf("yamledit: %q is not a scalar", yamlPath)
+		}
+		want = strings.Trim(node.GetToken().Origin, yamlSpace)
+	}
+	start, err := locate(text, node.GetToken(), want)
 	if err != nil {
 		return nil, fmt.Errorf("yamledit: %q: %w", yamlPath, err)
 	}
@@ -82,15 +96,8 @@ func SetLiteral(data []byte, docIndex int, yamlPath string, content string) ([]b
 	var end, blank int
 	rest := ""
 	switch n := node.(type) {
-	case *ast.AliasNode:
-		// Writing here would change what every other alias of the anchor
-		// reads too.
-		return nil, fmt.Errorf("yamledit: %q is an alias", yamlPath)
 	case *ast.LiteralNode:
-		header := strings.Trim(n.GetToken().Origin, yamlSpace)
-		if !strings.HasPrefix(text[start:], header) {
-			return nil, fmt.Errorf("yamledit: %q: cannot locate block scalar", yamlPath)
-		}
+		header := want
 		headerEnd := lineEnd(text, start)
 		rest = text[start+len(header) : headerEnd]
 		end = min(headerEnd+1, len(text))
@@ -107,13 +114,7 @@ func SetLiteral(data []byte, docIndex int, yamlPath string, content string) ([]b
 			blank++
 		}
 	default:
-		if _, ok := node.(ast.ScalarNode); !ok {
-			return nil, fmt.Errorf("yamledit: %q is not a scalar", yamlPath)
-		}
-		value := strings.Trim(node.GetToken().Origin, yamlSpace)
-		if !strings.HasPrefix(text[start:], value) {
-			return nil, fmt.Errorf("yamledit: %q: cannot locate scalar", yamlPath)
-		}
+		value := want
 		rest = text[start+len(value) : lineEnd(text, start+len(value))]
 		end = min(start+len(value)+len(rest)+1, len(text))
 	}
@@ -202,6 +203,38 @@ func offsetOf(text string, pos *token.Position) (int, error) {
 	return at, nil
 }
 
+// locate returns the byte offset in text of the token tk, whose source text
+// is want. The parser's column has been off for some layouts: goccy/go-yaml
+// reports a plain scalar followed by spaces at its end, a value after a tab
+// at the tab, and a value after a tag one column short. The fork this module
+// uses fixes those, and this stays for any layout still off: when want is
+// not at that position, it is looked for right after the token before it on
+// the same line (the ':' of the key, the '-' of the entry, or the tag), past the
+// spaces and tabs between them. That token's position is right in these
+// layouts, and taking the first thing after it never finds a key or another
+// value that happens to have the same text.
+func locate(text string, tk *token.Token, want string) (int, error) {
+	start, err := offsetOf(text, tk.Position)
+	if err == nil && strings.HasPrefix(text[start:], want) {
+		return start, nil
+	}
+	if prev := tk.Prev; prev != nil && prev.Position != nil && prev.Position.Line == tk.Position.Line {
+		if at, perr := offsetOf(text, prev.Position); perr == nil && strings.HasPrefix(text[at:], prev.Value) {
+			at += len(prev.Value)
+			for at < len(text) && (text[at] == ' ' || text[at] == '\t') {
+				at++
+			}
+			if strings.HasPrefix(text[at:], want) {
+				return at, nil
+			}
+		}
+	}
+	if err != nil {
+		return 0, err
+	}
+	return 0, fmt.Errorf("cannot locate the value")
+}
+
 // lineEnd returns the offset of the newline ending the line at i, or the
 // end of text.
 func lineEnd(text string, i int) int {
@@ -286,7 +319,7 @@ func literalBlockFor(content string, flow bool) (func(indent string) (string, st
 	}
 	header := "|"
 	if text == content {
-		// goccy/go-yaml strips trailing spaces from the last line of a
+		// go-yaml strips trailing spaces from the last line of a
 		// strip-chomped block when it reads it back.
 		if strings.HasSuffix(text, " ") || strings.HasSuffix(text, "\t") {
 			return nil, false
@@ -305,13 +338,13 @@ func literalBlockFor(content string, flow bool) (func(indent string) (string, st
 	}, true
 }
 
-// scalarFor returns content as a plain scalar when goccy/go-yaml writes one
+// scalarFor returns content as a plain scalar when go-yaml writes one
 // that reads back as content, and as a double-quoted scalar otherwise.
 func scalarFor(content string, flow bool) (string, error) {
 	if !utf8.ValidString(content) {
 		return "", fmt.Errorf("content is not valid UTF-8")
 	}
-	// goccy/go-yaml drops a tab in a plain scalar when it reads it back,
+	// go-yaml drops a tab in a plain scalar when it reads it back,
 	// and writes some control characters unquoted.
 	plain := !flow && !strings.ContainsFunc(content, func(r rune) bool { return r == '\t' || !unicode.IsPrint(r) && r != ' ' })
 	if plain {

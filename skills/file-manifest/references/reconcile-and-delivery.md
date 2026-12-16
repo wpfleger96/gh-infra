@@ -30,6 +30,24 @@ files:
     reconcile: create_only
 ```
 
+## Moving A File
+
+`moved_from` names a file's previous path. Plan deletes it, where it exists, in the same commit or PR that writes `path`, so a repo never has both (two release workflows would both run).
+
+```yaml
+files:
+  - path: .github/workflows/shared-ci.yml
+    source: ./templates/ci.yml
+    moved_from: .github/workflows/ci.yml
+```
+
+- Missing old path: only `path` is planned; remove `moved_from` once every repo has moved
+- The old path is deleted under any `reconcile`, including `create_only`
+- Rendered as a template; inherited by overrides; not allowed on directory sources
+- Error if the same FileSet writes or also moves the old path; conflict if another FileSet writes it to the same repo
+- Unreadable old path: the repo is left out of the plan
+- `import` reads only `path`
+
 ## Delivery
 
 `push`:
@@ -55,6 +73,7 @@ If a PR is already open for the branch, apply resets the branch and commits agai
 - Apply resets the PR branch to the default branch before committing, so two `pull_request` resources using the same branch on the same repo are rejected by `validate`/`plan`/`apply` (same explicit `branch`, or no `branch` and the same name: two `File`s for one repo, or unnamed `FileSet`s listing the same repos). Fix: distinct `branch`, or distinct `metadata.name` on a `FileSet`
 - A PR branch over 244 bytes (`refs/heads/` + branch is capped at 255; GitHub refuses it) is rejected by `validate`/`plan`/`apply`; an unnamed `FileSet` with many repos hits this via its default branch. Fix: set `metadata.name` or `branch`
 - `push` resources may share a repo freely
+- Several FileSets/Files for one repo are applied one at a time in manifest order (repos still in parallel; names compared without case). In a repo with no commits only the first gets a commit per file; later ones commit normally to the default branch
 - A repo with no commits (including one the same apply creates) has no branch for a PR: `pull_request` is planned and applied as `push` for that repo (plan shows `via push` with the reason; JSON `via: push` and a warning). If the repo had commits at plan but none at apply, apply fails it ("run plan again")
 
 ## File Modes

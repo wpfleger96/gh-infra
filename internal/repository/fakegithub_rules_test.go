@@ -111,6 +111,13 @@ func (f *fakeGitHub) apiOrg(path, method string) ([]byte, bool, error) {
 		}
 		return mustJSON(map[string]any{"total_count": len(roles), "custom_roles": roles}), false, nil
 	}
+	if path == "orgs/"+f.owner+"/teams" {
+		var teams []map[string]any
+		for _, slug := range fakeSortedKeysInt(org.Teams) {
+			teams = append(teams, map[string]any{"id": org.Teams[slug], "slug": slug})
+		}
+		return mustJSON(teams), false, nil
+	}
 	if slug, ok := strings.CutPrefix(path, "orgs/"+f.owner+"/teams/"); ok {
 		if id, ok := org.Teams[slug]; ok {
 			return mustJSON(map[string]any{"id": id, "slug": slug}), false, nil
@@ -539,8 +546,20 @@ func fillRuleDefaults(rule map[string]any) error {
 		if err := require("required_approving_review_count", "dismiss_stale_reviews_on_push", "require_code_owner_review", "require_last_push_approval", "required_review_thread_resolution"); err != nil {
 			return err
 		}
-		if _, ok := params["allowed_merge_methods"]; !ok {
+		methods, ok := params["allowed_merge_methods"]
+		if !ok {
 			params["allowed_merge_methods"] = []any{"merge", "squash", "rebase"}
+			break
+		}
+		// GitHub takes at least one of merge, squash and rebase.
+		list, _ := methods.([]any)
+		if len(list) == 0 {
+			return fakeStatus(gh.ErrValidation, "allowed_merge_methods must have at least one method")
+		}
+		for _, m := range list {
+			if m != "merge" && m != "squash" && m != "rebase" {
+				return fakeStatus(gh.ErrValidation, fmt.Sprintf("allowed_merge_methods: unknown method %v", m))
+			}
 		}
 	case "required_status_checks":
 		if err := require("required_status_checks", "strict_required_status_checks_policy"); err != nil {

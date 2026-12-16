@@ -95,11 +95,12 @@ func (p *Processor) FetchRepository(ctx context.Context, owner, name string, des
 	}
 
 	var (
-		bp       map[string]*CurrentBranchProtection
-		rulesets map[string]*CurrentRuleset
-		secrets  []string
-		vars     map[string]string
-		labels   map[string]*CurrentLabel
+		bp              map[string]*CurrentBranchProtection
+		rulesets        map[string]*CurrentRuleset
+		actionsPolicies map[string]*CurrentActionsPolicy
+		secrets         []string
+		vars            map[string]string
+		labels          map[string]*CurrentLabel
 	)
 
 	g, ctx := errgroup.WithContext(ctx)
@@ -119,6 +120,15 @@ func (p *Processor) FetchRepository(ctx context.Context, owner, name string, des
 			var err error
 			rulesets, err = p.fetchRulesets(ctx, owner, name, strict)
 			return record("rulesets", err)
+		})
+	}
+
+	if spec == nil || wantCollection(manifest.RepositorySpec.ManagesActionsPolicies, len(spec.ActionsPolicies), manifest.ActionsPoliciesReconcileMode(reconcile)) {
+		g.Go(func() error {
+			status("fetching actions policies...")
+			var err error
+			actionsPolicies, err = p.fetchActionsPolicies(ctx, owner, name, strict)
+			return record("actions_policies", err)
 		})
 	}
 
@@ -146,6 +156,16 @@ func (p *Processor) FetchRepository(ctx context.Context, owner, name string, des
 			var err error
 			labels, err = p.fetchLabels(ctx, owner, name, strict)
 			return record("labels", err)
+		})
+	}
+
+	var autolinks map[string]*CurrentAutolink
+	if spec == nil || wantCollection(manifest.RepositorySpec.ManagesAutolinks, len(spec.Autolinks), manifest.AutolinksReconcileMode(reconcile)) {
+		g.Go(func() error {
+			status("fetching autolinks...")
+			var err error
+			autolinks, err = p.fetchAutolinks(ctx, owner, name, strict)
+			return record("autolinks", err)
 		})
 	}
 
@@ -226,7 +246,7 @@ func (p *Processor) FetchRepository(ctx context.Context, owner, name string, des
 			if err == nil {
 				return nil
 			}
-			if !strict && (isIgnorableSubresourceError(err) || isParseError(err) || errors.Is(err, errSecurityAndAnalysisUnreadable)) {
+			if !strict && (isIgnorableSubresourceError(err) || isParseError(err) || errors.Is(err, errSecurityAndAnalysisUnreadable) || errors.Is(err, errNotAdministered)) {
 				for _, key := range keys {
 					_ = record(key, unreadSetting(err))
 				}
@@ -262,11 +282,23 @@ func (p *Processor) FetchRepository(ctx context.Context, owner, name string, des
 		}))
 	}
 
+	// administers is asked at most once per repository, and only when an
+	// answer needs it.
+	var (
+		adminOnce sync.Once
+		admin     bool
+		adminErr  error
+	)
+	administers := func() (bool, error) {
+		adminOnce.Do(func() { admin, adminErr = p.canAdminister(ctx, owner, name) })
+		return admin, adminErr
+	}
+
 	// For the security settings, 404 is handled inside the fetchers (it is
-	// the documented "disabled" response).
+	// the documented "disabled" response, but only for an admin's token).
 	if want(manifest.RepositorySpec.ManagesVulnerabilityAlerts) {
 		g.Go(fetchSetting("vulnerability alerts", []string{"security.vulnerability_alerts"}, func() error {
-			v, err := p.fetchVulnerabilityAlerts(ctx, owner, name)
+			v, err := p.fetchVulnerabilityAlerts(ctx, owner, name, administers)
 			vulnerabilityAlerts = v
 			return err
 		}))
@@ -274,7 +306,7 @@ func (p *Processor) FetchRepository(ctx context.Context, owner, name string, des
 
 	if want(manifest.RepositorySpec.ManagesAutomatedSecurityFixes) {
 		g.Go(fetchSetting("automated security fixes", []string{"security.automated_security_fixes"}, func() error {
-			v, err := p.fetchAutomatedSecurityFixes(ctx, owner, name)
+			v, err := p.fetchAutomatedSecurityFixes(ctx, owner, name, administers)
 			automatedSecurityFixes = v
 			return err
 		}))
@@ -293,7 +325,7 @@ func (p *Processor) FetchRepository(ctx context.Context, owner, name string, des
 	if want(manifest.RepositorySpec.ManagesSecretScanning) || want(manifest.RepositorySpec.ManagesSecretScanningPushProtection) {
 		g.Go(fetchSetting("secret scanning", []string{"security.secret_scanning", "security.secret_scanning_push_protection"}, func() error {
 			var err error
-			secretScanning, pushProtection, err = p.fetchSecretScanning(ctx, owner, name, repo.Visibility)
+			secretScanning, pushProtection, err = p.fetchSecretScanning(ctx, owner, name, repo.Visibility, administers)
 			return err
 		}))
 	}
@@ -304,9 +336,11 @@ func (p *Processor) FetchRepository(ctx context.Context, owner, name string, des
 
 	repo.BranchProtection = bp
 	repo.Rulesets = rulesets
+	repo.ActionsPolicies = actionsPolicies
 	repo.Secrets = secrets
 	repo.Variables = vars
 	repo.Labels = labels
+	repo.Autolinks = autolinks
 	repo.Milestones = milestones
 	repo.Environments = environments
 	repo.Actions = actions
@@ -537,16 +571,36 @@ func (p *Processor) fetchPages(ctx context.Context, owner, name string, spec *ma
 	return cur, nil
 }
 
+// errNotAdministered marks a 404 that GitHub gives both for a disabled
+// setting and to a token that does not administer the repository, answered
+// to a token that does not: the setting cannot be read.
+var errNotAdministered = errors.New("GitHub answers 404 both when it is disabled and to a token that does not administer the repository, and this token does not administer it")
+
+// disabledOn404 reads a 404 of an admin-only security setting: disabled for a
+// token that administers the repository, unread for any other (#348).
+func disabledOn404(err error, administers func() (bool, error)) error {
+	admin, aerr := administers()
+	if aerr != nil {
+		return aerr
+	}
+	if !admin {
+		return fmt.Errorf("%w: %w", errNotAdministered, err)
+	}
+	return nil
+}
+
 // fetchVulnerabilityAlerts returns whether Dependabot vulnerability alerts are
 // enabled on the repository. The GitHub API signals state via HTTP status:
-// 204 No Content when enabled, 404 Not Found when disabled.
-func (p *Processor) fetchVulnerabilityAlerts(ctx context.Context, owner, name string) (bool, error) {
+// 204 No Content when enabled, 404 Not Found when disabled, but also 404 to a
+// token that does not administer the repository, so a 404 is disabled only
+// for one that does (administers).
+func (p *Processor) fetchVulnerabilityAlerts(ctx context.Context, owner, name string, administers func() (bool, error)) (bool, error) {
 	_, err := p.runner.Run(ctx,
 		"api", fmt.Sprintf("repos/%s/%s/vulnerability-alerts", owner, name),
 	)
 	if err != nil {
 		if errors.Is(err, gh.ErrNotFound) {
-			return false, nil
+			return false, disabledOn404(err, administers)
 		}
 		return false, err
 	}
@@ -556,14 +610,15 @@ func (p *Processor) fetchVulnerabilityAlerts(ctx context.Context, owner, name st
 // fetchAutomatedSecurityFixes returns whether Dependabot security updates
 // (automated security fixes) are enabled on the repository.
 // The endpoint may return 404 when the feature is unavailable on the repo
-// (e.g. vulnerability alerts disabled); treat that as disabled.
-func (p *Processor) fetchAutomatedSecurityFixes(ctx context.Context, owner, name string) (bool, error) {
+// (e.g. vulnerability alerts disabled), which is disabled, and to a token
+// that does not administer the repository, which cannot read it.
+func (p *Processor) fetchAutomatedSecurityFixes(ctx context.Context, owner, name string, administers func() (bool, error)) (bool, error) {
 	out, err := p.runner.Run(ctx,
 		"api", fmt.Sprintf("repos/%s/%s/automated-security-fixes", owner, name),
 	)
 	if err != nil {
 		if errors.Is(err, gh.ErrNotFound) {
-			return false, nil
+			return false, disabledOn404(err, administers)
 		}
 		return false, err
 	}
@@ -614,8 +669,8 @@ var errSecurityAndAnalysisUnreadable = errors.New("cannot read security_and_anal
 // with the Administration permission, so that alone does not tell it from a
 // token without access. For a field left out of a repository that is not
 // public, the token is asked for what only an admin can read
-// (canAdminister).
-func (p *Processor) fetchSecretScanning(ctx context.Context, owner, name, visibility string) (scanning, pushProtection *bool, err error) {
+// (administers, which is canAdminister).
+func (p *Processor) fetchSecretScanning(ctx context.Context, owner, name, visibility string, administers func() (bool, error)) (scanning, pushProtection *bool, err error) {
 	out, err := p.runner.Run(ctx,
 		"api", fmt.Sprintf("repos/%s/%s", owner, name),
 		"--jq", "{admin: .permissions.admin, security_and_analysis}",
@@ -633,17 +688,13 @@ func (p *Processor) fetchSecretScanning(ctx context.Context, owner, name, visibi
 		return nil, nil, err
 	}
 	notAdmin := fmt.Errorf("%w: GitHub returns it only to repository admins, organization owners and security managers", errSecurityAndAnalysisUnreadable)
-	// admin is asked once, and only for a field that is left out of a
+	// administers is asked only for a field that is left out of a
 	// repository that is not public.
-	var asked, admin bool
 	isAdmin := func() (bool, error) {
-		if raw.Admin || asked {
-			return raw.Admin || admin, nil
+		if raw.Admin {
+			return true, nil
 		}
-		var err error
-		admin, err = p.canAdminister(ctx, owner, name)
-		asked = err == nil
-		return admin, err
+		return administers()
 	}
 	enabled := func(field string) (*bool, error) {
 		f, ok := raw.SecurityAndAnalysis[field]
@@ -952,11 +1003,12 @@ func (p *Processor) fetchRuleset(ctx context.Context, owner, name string, id int
 		switch env.Type {
 		case "pull_request":
 			var params struct {
-				RequiredApprovingReviewCount   int  `json:"required_approving_review_count"`
-				DismissStaleReviewsOnPush      bool `json:"dismiss_stale_reviews_on_push"`
-				RequireCodeOwnerReview         bool `json:"require_code_owner_review"`
-				RequireLastPushApproval        bool `json:"require_last_push_approval"`
-				RequiredReviewThreadResolution bool `json:"required_review_thread_resolution"`
+				RequiredApprovingReviewCount   int      `json:"required_approving_review_count"`
+				DismissStaleReviewsOnPush      bool     `json:"dismiss_stale_reviews_on_push"`
+				RequireCodeOwnerReview         bool     `json:"require_code_owner_review"`
+				RequireLastPushApproval        bool     `json:"require_last_push_approval"`
+				RequiredReviewThreadResolution bool     `json:"required_review_thread_resolution"`
+				AllowedMergeMethods            []string `json:"allowed_merge_methods"`
 			}
 			if err := json.Unmarshal(env.Parameters, &params); err == nil {
 				rs.Rules.PullRequest = &CurrentRulesetPullRequest{
@@ -965,6 +1017,7 @@ func (p *Processor) fetchRuleset(ctx context.Context, owner, name string, id int
 					RequireCodeOwnerReview:         params.RequireCodeOwnerReview,
 					RequireLastPushApproval:        params.RequireLastPushApproval,
 					RequiredReviewThreadResolution: params.RequiredReviewThreadResolution,
+					AllowedMergeMethods:            params.AllowedMergeMethods,
 				}
 			}
 		case "required_status_checks":
@@ -1362,7 +1415,8 @@ func normalizeDueOn(raw string) string {
 func (p *Processor) enrichLabelDeleteInfo(ctx context.Context, changes []Change) {
 	for i := range changes {
 		c := &changes[i]
-		if c.Resource != manifest.ResourceLabel || c.Type != ChangeDelete {
+		// The deletion of a new repository's default labels names no label.
+		if c.Resource != manifest.ResourceLabel || c.Type != ChangeDelete || IsDefaultLabelsDeletion(*c) {
 			continue
 		}
 		// c.Name is "owner/repo"
@@ -1672,6 +1726,7 @@ var permissionFor = map[string]string{
 	"secrets":                  "Secrets",
 	"variables":                "Variables",
 	"labels":                   "Issues",
+	"autolinks":                "Administration",
 	"milestones":               "Issues",
 	"commit message settings":  "Contents",
 	"release immutability":     "Administration",
@@ -1684,6 +1739,9 @@ var permissionFor = map[string]string{
 // fetchError wraps a failed fetch of what. A 403 on a managed resource says
 // that it could not be read, and which permission reads it.
 func fetchError(strict bool, what, owner, name string, err error) error {
+	if errors.Is(err, errNotAdministered) {
+		return fmt.Errorf("cannot read %s of %s/%s: %w", what, owner, name, err)
+	}
 	if forbiddenWhenManaged(strict, err) {
 		if perm := permissionFor[what]; perm != "" {
 			return fmt.Errorf("cannot read %s of %s/%s (the token needs the %s permission): %w", what, owner, name, perm, err)

@@ -86,6 +86,8 @@ func (p *Processor) Plan(ctx context.Context, fileSets []*manifest.FileSet, filt
 		}
 	}
 
+	archived := newArchivedLookup(p)
+
 	// Process each unit concurrently; collect results in order.
 	type unitResult struct {
 		changes []Change
@@ -115,42 +117,14 @@ func (p *Processor) Plan(ctx context.Context, fileSets []*manifest.FileSet, filt
 				dirEntries[file.DirScope] = entryInfo{i, file.Description}
 			}
 		}
-		var out []Change
+		var out, moves []Change
 		var modes *modeLookup // fetched on first use by a file with `executable` set
 		for i, file := range u.files {
 			updateStatus("fetching file " + file.Path + "...")
-			// Template rendering (deep copy vars to avoid data races)
-			needsTemplate := HasTemplate(file.Content, file.Vars) || HasTemplate(file.Path, nil)
-			if needsTemplate {
-				varsCopy := copyVars(file.Vars)
-				// Render path
-				if HasTemplate(file.Path, nil) {
-					renderedPath, err := RenderTemplate(file.Path, fullName, varsCopy)
-					if err != nil {
-						err = fmt.Errorf("template path %s for %s: %w", file.Path, fullName, err)
-						tracker.Error(fullName, err)
-						return unitResult{err: err}
-					}
-					file.Path = renderedPath
-				}
-				// Render content
-				rendered, err := RenderTemplate(file.Content, fullName, varsCopy)
-				if err != nil {
-					err = fmt.Errorf("template %s for %s: %w", file.Path, fullName, err)
-					tracker.Error(fullName, err)
-					return unitResult{err: err}
-				}
-				file.Content = rendered
-			}
-			// Apply unified diff patches (after template rendering)
-			if len(file.Patches) > 0 {
-				patched, err := ApplyPatches(EnsureTrailingNewline(file.Content), file.Patches)
-				if err != nil {
-					err = fmt.Errorf("patch %s for %s: %w", file.Path, fullName, err)
-					tracker.Error(fullName, err)
-					return unitResult{err: err}
-				}
-				file.Content = patched
+			file, err := renderFile(file, fullName)
+			if err != nil {
+				tracker.Error(fullName, err)
+				return unitResult{err: err}
 			}
 			// create_only: create if missing, skip entirely if exists
 			plan := p.planFile
@@ -177,6 +151,26 @@ func (p *Processor) Plan(ctx context.Context, fileSets []*manifest.FileSet, filt
 				change.Entry, change.EntryIndex = file.DirScope, e.index
 			}
 			out = append(out, change)
+			if file.MovedFrom != "" {
+				moves = append(moves, movedAway(change, file.MovedFrom))
+			}
+		}
+		if err := checkMoves(out, moves); err != nil {
+			tracker.Error(fullName, err)
+			return unitResult{err: err}
+		}
+		for _, m := range moves {
+			updateStatus("fetching file " + m.Path + "...")
+			old, err := p.fetchCurrentFile(ctx, fullName, m.Path)
+			if err != nil {
+				// Writing the new path alone could leave both files.
+				tracker.Error(fullName, err)
+				return unitResult{}
+			}
+			if old.Exists {
+				m.Type, m.Current, m.SHA = ChangeDelete, old.Content, old.SHA
+			}
+			out = append(out, m)
 		}
 		// Authoritative mode: detect orphaned files in target repo
 		allPlannedPaths := make(map[string]bool)
@@ -227,6 +221,17 @@ func (p *Processor) Plan(ctx context.Context, fileSets []*manifest.FileSet, filt
 				return unitResult{err: err}
 			}
 		}
+		if HasChanges(out) {
+			updateStatus("checking whether the repository is archived...")
+			isArchived, err := archived.get(ctx, fullName)
+			if err != nil {
+				tracker.Error(fullName, err)
+				return unitResult{}
+			}
+			for i := range out {
+				out[i].Archived = isArchived
+			}
+		}
 		if u.via == manifest.ViaPullRequest && HasChanges(out) {
 			empty, err := p.hasNoCommits(ctx, fullName, modes)
 			if err != nil {
@@ -256,6 +261,41 @@ func (p *Processor) Plan(ctx context.Context, fileSets []*manifest.FileSet, filt
 		changes = append(changes, r.changes...)
 	}
 	return changes, nil
+}
+
+// renderFile returns file as it is written to repo: its path and content
+// with templates rendered, then its patches applied.
+func renderFile(file manifest.FileEntry, repo string) (manifest.FileEntry, error) {
+	if HasTemplate(file.Content, file.Vars) || HasTemplate(file.Path, nil) {
+		varsCopy := copyVars(file.Vars) // deep copy to avoid data races
+		if HasTemplate(file.Path, nil) {
+			renderedPath, err := RenderTemplate(file.Path, repo, varsCopy)
+			if err != nil {
+				return file, fmt.Errorf("template path %s for %s: %w", file.Path, repo, err)
+			}
+			file.Path = renderedPath
+		}
+		rendered, err := RenderTemplate(file.Content, repo, varsCopy)
+		if err != nil {
+			return file, fmt.Errorf("template %s for %s: %w", file.Path, repo, err)
+		}
+		file.Content = rendered
+	}
+	if HasTemplate(file.MovedFrom, nil) {
+		rendered, err := RenderTemplate(file.MovedFrom, repo, copyVars(file.Vars))
+		if err != nil {
+			return file, fmt.Errorf("template moved_from %s for %s: %w", file.MovedFrom, repo, err)
+		}
+		file.MovedFrom = rendered
+	}
+	if len(file.Patches) > 0 {
+		patched, err := ApplyPatches(EnsureTrailingNewline(file.Content), file.Patches)
+		if err != nil {
+			return file, fmt.Errorf("patch %s for %s: %w", file.Path, repo, err)
+		}
+		file.Content = patched
+	}
+	return file, nil
 }
 
 // hasNoCommits reports whether repo exists and has no commits, which is how
@@ -296,19 +336,23 @@ func (p *Processor) planCreateOnly(ctx context.Context, fileSetName, repo string
 	}
 	if !current.Exists {
 		return Change{
-			FileSetID: fileSetName,
-			Target:    repo,
-			Path:      file.Path,
-			Type:      ChangeCreate,
-			Desired:   file.Content,
-			Mode:      fileMode(file.Executable),
+			FileSetID:         fileSetName,
+			Target:            repo,
+			Path:              file.Path,
+			Type:              ChangeCreate,
+			Desired:           file.Content,
+			Mode:              fileMode(file.Executable),
+			createOnly:        true,
+			createOnlyContent: file.Content,
 		}, nil
 	}
 	return Change{
-		FileSetID: fileSetName,
-		Target:    repo,
-		Path:      file.Path,
-		Type:      ChangeNoOp,
+		FileSetID:         fileSetName,
+		Target:            repo,
+		Path:              file.Path,
+		Type:              ChangeNoOp,
+		createOnly:        true,
+		createOnlyContent: file.Content,
 	}, nil
 }
 
@@ -431,4 +475,41 @@ func (p *Processor) fetchDirectoryContents(ctx context.Context, repo, dirPath st
 		}
 	}
 	return files, nil
+}
+
+// movedAway returns the change for the old path of a file with moved_from,
+// planned by the same entry as c: a no-op until the old path is read.
+func movedAway(c Change, oldPath string) Change {
+	return Change{
+		FileSetID:   c.FileSetID,
+		Target:      c.Target,
+		Path:        oldPath,
+		Type:        ChangeNoOp,
+		Entry:       c.Entry,
+		EntryIndex:  c.EntryIndex,
+		Description: c.Description,
+		movedAway:   true,
+	}
+}
+
+// checkMoves returns an error when a FileSet's moved_from, once rendered,
+// names a path the same FileSet writes or another of its entries moves
+// away: it would delete or keep a file it also declares. Between FileSets
+// the same is a conflict (see Conflicts).
+func checkMoves(writes, moves []Change) error {
+	written := make(map[string]bool, len(writes))
+	for _, c := range writes {
+		written[c.Path] = true
+	}
+	moved := make(map[string]bool, len(moves))
+	for _, m := range moves {
+		switch {
+		case written[m.Path]:
+			return fmt.Errorf("moved_from %s on %s names a file the same FileSet writes", m.Path, m.Entry)
+		case moved[m.Path]:
+			return fmt.Errorf("moved_from %s is set on two entries", m.Path)
+		}
+		moved[m.Path] = true
+	}
+	return nil
 }

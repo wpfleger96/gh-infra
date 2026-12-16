@@ -32,11 +32,21 @@ func (s RepositorySpec) ManagesLabels() bool {
 	return s.LabelsSet || len(s.Labels) > 0 || s.LabelSync != nil
 }
 
+// ManagesAutolinks reports whether autolinks are managed.
+func (s RepositorySpec) ManagesAutolinks() bool {
+	return s.AutolinksSet || len(s.Autolinks) > 0
+}
+
 // ManagesMilestones reports whether any milestone is declared.
 func (s RepositorySpec) ManagesMilestones() bool { return len(s.Milestones) > 0 }
 
 // ManagesActions reports whether Actions settings are managed.
 func (s RepositorySpec) ManagesActions() bool { return s.Actions != nil }
+
+// ManagesActionsPolicies reports whether Actions policies are managed.
+func (s RepositorySpec) ManagesActionsPolicies() bool {
+	return s.ActionsPoliciesSet || len(s.ActionsPolicies) > 0
+}
 
 // ManagesCommitMessageSettings reports whether any setting read from
 // GET /repos/{owner}/{repo} (rather than gh repo view) is managed: auto-merge,

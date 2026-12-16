@@ -39,6 +39,38 @@ type fakeGitHub struct {
 	// defaultLabels are the labels GitHub creates in a new repository; an
 	// organization can change them.
 	defaultLabels []fakeLabel
+	// unknownWrites is how many writes after gh repo create are answered
+	// with 404 and not made: GitHub does not know a new repository on every
+	// endpoint for a few seconds (seen 2026-12, on Actions permissions).
+	unknownWrites int
+	created       bool
+	// defaultLabelsAfter is how many label commands after gh repo create
+	// come before GitHub makes the default labels (seen 2026-12: none right
+	// after the create, all of them two to four seconds later). The fake makes
+	// none if the repository has a label by then: GitHub made none after a
+	// label with a default's name was created first (seen once, 2026-12; a
+	// label with another name was not tried).
+	defaultLabelsAfter int
+	pendingLabels      []fakeLabel
+	// unknownLabelReads is how many reads of the labels after gh repo create
+	// are answered with 404.
+	unknownLabelReads int
+}
+
+// labelTick counts a label command toward defaultLabelsAfter, and makes the
+// default labels when it is reached.
+func (f *fakeGitHub) labelTick() {
+	if f.pendingLabels == nil {
+		return
+	}
+	f.defaultLabelsAfter--
+	if f.defaultLabelsAfter > 0 {
+		return
+	}
+	if len(f.s.Labels) == 0 {
+		f.s.Labels = f.pendingLabels
+	}
+	f.pendingLabels = nil
 }
 
 type fakeState struct {
@@ -72,6 +104,11 @@ type fakeState struct {
 	// a repository that is not public only.
 	ForkPRWorkflows fakeForkPRWorkflows
 
+	// ActionsPolicies are the policies the list returns: the repository's
+	// own, and the ones that apply from its organization.
+	ActionsPolicies []*fakeActionsPolicy
+	NextPolicyID    int
+
 	Labels     []fakeLabel
 	Secrets    map[string]string // name -> value; GitHub returns names only
 	Variables  map[string]string
@@ -92,6 +129,9 @@ type fakeState struct {
 
 	// Pages is the GitHub Pages site, nil when there is none.
 	Pages *fakePages
+
+	Autolinks      []fakeAutolink
+	NextAutolinkID int
 }
 
 // fakeRepo holds the repository fields under their REST names.
@@ -173,6 +213,9 @@ func newFakeGitHub(owner, name string, s fakeState) *fakeGitHub {
 	for _, rs := range s.Rulesets {
 		s.NextRulesetID = max(s.NextRulesetID, rs.ID)
 	}
+	for _, a := range s.Autolinks {
+		s.NextAutolinkID = max(s.NextAutolinkID, a.ID)
+	}
 	return &fakeGitHub{owner: owner, name: name, s: s}
 }
 
@@ -231,7 +274,8 @@ func (f *fakeGitHub) handle(body []byte, args []string) ([]byte, error) {
 	// too, so restore a deep copy.
 	var before []byte
 	readOnly := f.s.Repo.Archived && !strings.HasPrefix(cmd, "repo unarchive ")
-	if readOnly {
+	unknown := f.created && f.unknownWrites > 0 && f.aboutRepository(args)
+	if readOnly || unknown {
 		before, _ = json.Marshal(f.s)
 	}
 	if f.missing && f.aboutRepository(args) && !strings.HasPrefix(cmd, "repo create ") {
@@ -243,6 +287,12 @@ func (f *fakeGitHub) handle(body []byte, args []string) ([]byte, error) {
 		return nil, fakeStatus(gh.ErrNotFound, "Not Found")
 	}
 	out, wrote, err := f.dispatch(body, args)
+	if unknown && wrote {
+		f.unknownWrites--
+		f.s = fakeState{}
+		_ = json.Unmarshal(before, &f.s)
+		return nil, fakeStatus(gh.ErrNotFound, "Not Found")
+	}
 	if readOnly && wrote {
 		f.s = fakeState{}
 		_ = json.Unmarshal(before, &f.s)
@@ -384,9 +434,13 @@ func (f *fakeGitHub) repoCmd(args []string) ([]byte, bool, error) {
 			NoSecretScanning:             f.s.NoSecretScanning,
 		}
 		f.s = newFakeGitHub(f.owner, f.name, f.s).s
+		if f.defaultLabelsAfter > 0 && len(f.s.Labels) > 0 {
+			f.pendingLabels, f.s.Labels = f.s.Labels, nil
+		}
 		// A new repository has no commit, so no branch yet.
 		f.s.Repo.DefaultBranch = ""
 		f.missing = false
+		f.created = true
 		return nil, true, nil
 	case "archive", "unarchive":
 		if !slices.Contains(args, "--yes") {
@@ -513,6 +567,11 @@ func (f *fakeGitHub) api(body []byte, args []string) ([]byte, bool, error) {
 		}
 		return out, wrote, err
 	case sub == "automated-security-fixes":
+		// 404 for a token that is not an admin's, as for the alerts
+		// (observed).
+		if method == "GET" && f.s.NotAdmin {
+			return nil, false, fakeStatus(gh.ErrNotFound, "Not Found")
+		}
 		if method == "PUT" && !f.s.VulnerabilityAlerts {
 			return nil, false, fakeStatus(gh.ErrValidation, "vulnerability alerts are disabled")
 		}
@@ -533,12 +592,41 @@ func (f *fakeGitHub) api(body []byte, args []string) ([]byte, bool, error) {
 		return f.apiEnvironments(sub, method, body, rest)
 	case strings.HasPrefix(sub, "collaborators/"):
 		return f.apiCollaborator(strings.TrimPrefix(sub, "collaborators/"), method)
+	case sub == "commits/HEAD/check-runs" && method == "GET":
+		// The apps that reported a check; the fake has every app of the
+		// organization report one. The jq of the command is applied.
+		var runs []map[string]any
+		for _, slug := range fakeSortedKeysInt(f.s.Org.Apps) {
+			runs = append(runs, map[string]any{"app": map[string]any{"id": f.s.Org.Apps[slug], "slug": slug}})
+		}
+		return mustJSON(runs), false, nil
 	case sub == "rulesets" || strings.HasPrefix(sub, "rulesets/"):
 		return f.apiRulesets(sub, method, body)
+	case sub == "actions/policies" || strings.HasPrefix(sub, "actions/policies?") || strings.HasPrefix(sub, "actions/policies/"):
+		return f.apiActionsPolicies(sub, method, body)
+	case sub == "labels?per_page=100":
+		if method != "GET" || !slices.Contains(rest, "--paginate") {
+			return nil, false, errUnknown
+		}
+		if jq, _ := fakeFlag(rest, "--jq"); jq != ".[].name" {
+			return nil, false, errUnknown
+		}
+		f.labelTick()
+		if f.unknownLabelReads > 0 {
+			f.unknownLabelReads--
+			return nil, false, fakeStatus(gh.ErrNotFound, "repository "+f.fullName())
+		}
+		names := make([]string, 0, len(f.s.Labels))
+		for _, l := range f.s.Labels {
+			names = append(names, l.Name)
+		}
+		return fakeLines(names), false, nil
 	case sub == "labels" || strings.HasPrefix(sub, "labels/"):
 		return f.apiLabel(strings.TrimPrefix(sub, "labels/"), method, body)
 	case sub == "milestones?state=all&per_page=100" && method == "GET" && slices.Contains(rest, "--paginate"):
 		return mustJSON(f.s.Milestones), false, nil
+	case sub == "autolinks" || strings.HasPrefix(sub, "autolinks/"):
+		return f.apiAutolinks(strings.TrimPrefix(strings.TrimPrefix(sub, "autolinks"), "/"), method, body)
 	case sub == "milestones" || strings.HasPrefix(sub, "milestones/"):
 		return f.apiMilestone(strings.TrimPrefix(sub, "milestones"), method, body)
 	}
@@ -920,6 +1008,7 @@ func (f *fakeGitHub) labelCmd(args []string) ([]byte, bool, error) {
 	if repo, _ := fakeFlag(args, "--repo"); repo != f.fullName() {
 		return nil, false, errUnknown
 	}
+	f.labelTick()
 	switch args[0] {
 	case "list":
 		if j, _ := fakeFlag(args, "--json"); j != "name,color,description" {

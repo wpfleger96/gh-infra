@@ -2,6 +2,8 @@ package manifest
 
 import (
 	"fmt"
+	"net/url"
+	"regexp"
 	"strings"
 )
 
@@ -14,6 +16,9 @@ func (r *Repository) Validate() error {
 	}
 	name := r.Metadata.Name
 	if err := checkLabelNames(name+": spec.labels", r.Spec.Labels); err != nil {
+		return err
+	}
+	if err := checkAutolinks(name+": spec.autolinks", r.Spec.Autolinks); err != nil {
 		return err
 	}
 	if r.Reconcile != nil {
@@ -67,6 +72,11 @@ func (r *Repository) Validate() error {
 				return fmt.Errorf("%s: rulesets[%s].conditions.ref_name.include must not be empty", name, rs.Name)
 			}
 		}
+		if rs.Rules.PullRequestEnabled() {
+			if err := validateAllowedMergeMethods(rs.Rules.PullRequest.AllowedMergeMethods); err != nil {
+				return fmt.Errorf("%s: rulesets[%s].rules.pull_request.allowed_merge_methods %w", name, rs.Name, err)
+			}
+		}
 		if update := rs.Rules.Update; update != nil && update.AllowsFetchAndMerge != nil {
 			if update.Enabled != nil && !*update.Enabled {
 				return fmt.Errorf("%s: rulesets[%s].rules.update.allows_fetch_and_merge requires update to be enabled", name, rs.Name)
@@ -74,6 +84,11 @@ func (r *Repository) Validate() error {
 			if rs.Target != nil && *rs.Target == RulesetTargetTag {
 				return fmt.Errorf("%s: rulesets[%s].rules.update.allows_fetch_and_merge is only supported for branch rulesets", name, rs.Name)
 			}
+		}
+	}
+	for i, p := range r.Spec.ActionsPolicies {
+		if err := validateActionsPolicy(fmt.Sprintf("%s: actions_policies[%d]", name, i), p); err != nil {
+			return err
 		}
 	}
 	// Secrets/Variables: element tag validation (unique handled by tags)
@@ -264,6 +279,45 @@ func checkLabelNames(path string, labels []Label) error {
 	return nil
 }
 
+// autolinkPrefix is what GitHub accepts as an autolink prefix.
+var autolinkPrefix = regexp.MustCompile(`^[A-Za-z0-9.\-_+=:/#]{1,32}$`)
+
+// checkAutolinks rejects the autolinks GitHub would refuse to create: a
+// prefix with other characters or over 32 of them, a URL template that is not
+// an absolute URL or has no <num>, and two prefixes that are the same or
+// where one starts with the other, compared without case.
+func checkAutolinks(path string, autolinks []Autolink) error {
+	for i, a := range autolinks {
+		p := fmt.Sprintf("%s[%d]", path, i)
+		if err := ValidateStruct(p, &a); err != nil {
+			return err
+		}
+		if !autolinkPrefix.MatchString(a.KeyPrefix) {
+			return fmt.Errorf("%s: key_prefix %q must be 1 to 32 letters, numbers or .-_+=:/#", p, a.KeyPrefix)
+		}
+		if !strings.Contains(a.URLTemplate, "<num>") {
+			return fmt.Errorf("%s: url_template %q must contain <num>, which stands for the reference", p, a.URLTemplate)
+		}
+		if u, err := url.Parse(a.URLTemplate); err != nil || u.Scheme == "" || u.Host == "" {
+			return fmt.Errorf("%s: url_template %q must be an absolute URL", p, a.URLTemplate)
+		}
+		for _, b := range autolinks[:i] {
+			if AutolinksOverlap(a.KeyPrefix, b.KeyPrefix) {
+				return fmt.Errorf("%s: key_prefix %q overlaps %q: GitHub refuses two prefixes where one starts with the other, ignoring case", path, b.KeyPrefix, a.KeyPrefix)
+			}
+		}
+	}
+	return nil
+}
+
+// AutolinksOverlap reports whether GitHub refuses autolinks with prefixes a
+// and b on the same repository: one starts with the other, ignoring case,
+// which includes the same prefix.
+func AutolinksOverlap(a, b string) bool {
+	a, b = strings.ToLower(a), strings.ToLower(b)
+	return strings.HasPrefix(a, b) || strings.HasPrefix(b, a)
+}
+
 // Validate checks that the File has valid field values.
 func (f *File) Validate() error {
 	// Recursive tag-based validation for metadata and spec
@@ -354,4 +408,29 @@ func (r *ParseResult) describeFileSet(fs *FileSet) string {
 		}
 	}
 	return fmt.Sprintf("%q", fs.Identity())
+}
+
+// validateAllowedMergeMethods checks a ruleset's allowed_merge_methods, which
+// GitHub rejects when it is empty or names a method it does not know. nil is
+// a list the manifest leaves out.
+func validateAllowedMergeMethods(methods []string) error {
+	if methods == nil {
+		return nil
+	}
+	if len(methods) == 0 {
+		return fmt.Errorf("is empty; list at least one of merge, squash, rebase, or leave it out")
+	}
+	seen := make(map[string]bool, len(methods))
+	for _, m := range methods {
+		switch m {
+		case "merge", "squash", "rebase":
+		default:
+			return fmt.Errorf("has unknown method %q; use merge, squash or rebase", m)
+		}
+		if seen[m] {
+			return fmt.Errorf("lists %q twice", m)
+		}
+		seen[m] = true
+	}
+	return nil
 }

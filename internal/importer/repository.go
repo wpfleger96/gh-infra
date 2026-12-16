@@ -10,7 +10,7 @@ import (
 	"github.com/babarot/gh-infra/internal/manifest"
 	"github.com/babarot/gh-infra/internal/yamledit"
 
-	"github.com/goccy/go-yaml"
+	"github.com/babarot/go-yaml/v2"
 )
 
 // DiffInput holds the inputs for planning a single repository's import.
@@ -36,16 +36,7 @@ func DiffRepository(input DiffInput) (RepoResult, error) {
 		local := doc.Resource.Spec
 		imported := input.Imported.Spec
 
-		// Preserve local secrets — GitHub API cannot return secret values.
-		imported.Secrets = local.Secrets
-		// Preserve local label_sync — this is a local policy, not GitHub state.
-		imported.LabelSync = local.LabelSync
-		// Preserve ruleset parameters GitHub accepts but may not return.
-		imported.Rulesets = preserveUnreturnedRulesetParams(local.Rulesets, imported.Rulesets)
-		// Preserve the environments' secrets, as the repository's.
-		imported.Environments, imported.EnvironmentsSet = importedEnvironments(local, imported)
-		// Keep what could not be read as the manifest has it.
-		keepUnread(&imported, local, input.Unread)
+		keepLocalOnly(&imported, local, input.Unread)
 
 		fullName := doc.Resource.Metadata.FullName()
 		for _, w := range unreadWarnings(input.Unread) {
@@ -88,6 +79,20 @@ func DiffRepository(input DiffInput) (RepoResult, error) {
 	return plan, nil
 }
 
+// keepLocalOnly copies into the imported spec what GitHub cannot return, from
+// local, so that import does not report it as removed: secrets (their values
+// cannot be read), label_sync (a local policy), ruleset parameters GitHub
+// accepts but may not return, environment secrets, and every field that could
+// not be read. Both DiffRepository and DiffRepositorySet use it, so a new field
+// of this kind is added here once.
+func keepLocalOnly(imported *manifest.RepositorySpec, local manifest.RepositorySpec, unread map[string]error) {
+	imported.Secrets = local.Secrets
+	imported.LabelSync = local.LabelSync
+	imported.Rulesets = preserveUnreturnedRulesetParams(local.Rulesets, imported.Rulesets)
+	imported.Environments, imported.EnvironmentsSet = importedEnvironments(local, *imported)
+	keepUnread(imported, local, unread)
+}
+
 // preserveUnreturnedRulesetParams carries local ruleset parameters over to
 // the imported rulesets when GitHub accepted them but does not return them.
 // GitHub may omit update_allows_fetch_and_merge from responses (e.g. on
@@ -108,6 +113,7 @@ func preserveUnreturnedRulesetParams(local, imported []manifest.Ruleset) []manif
 			continue
 		}
 		keepRemovalForms(&result[i], lrs)
+		keepMergeMethodsOrder(&result[i], lrs)
 		if lrs.Rules.Update == nil || lrs.Rules.Update.AllowsFetchAndMerge == nil {
 			continue
 		}
@@ -139,6 +145,22 @@ func keepRemovalForms(imported *manifest.Ruleset, local manifest.Ruleset) {
 	if local.BypassActorsSet && len(local.BypassActors) == 0 && len(imported.BypassActors) == 0 {
 		imported.BypassActorsSet = true
 	}
+}
+
+// keepMergeMethodsOrder keeps the manifest's allowed_merge_methods when
+// GitHub has the same methods in another order, since they are a set; without
+// this import would rewrite the list on every run.
+func keepMergeMethodsOrder(imported *manifest.Ruleset, local manifest.Ruleset) {
+	if !local.Rules.PullRequestEnabled() || !imported.Rules.PullRequestEnabled() {
+		return
+	}
+	lm, im := local.Rules.PullRequest.AllowedMergeMethods, imported.Rules.PullRequest.AllowedMergeMethods
+	if lm == nil || slices.Equal(lm, im) || !stringSliceEqual(lm, im) {
+		return
+	}
+	pr := *imported.Rules.PullRequest
+	pr.AllowedMergeMethods = lm
+	imported.Rules.PullRequest = &pr
 }
 
 // rulesetsEqual compares two rulesets the way the manifest means them: a
@@ -182,13 +204,9 @@ func DiffRepositorySet(input DiffInput) (RepoResult, error) {
 		}
 
 		imported := input.Imported.Spec
-		imported.Secrets = doc.Resource.Spec.Secrets
-		imported.LabelSync = doc.Resource.Spec.LabelSync
-		imported.Rulesets = preserveUnreturnedRulesetParams(doc.Resource.Spec.Rulesets, imported.Rulesets)
-		imported.Environments, imported.EnvironmentsSet = importedEnvironments(doc.Resource.Spec, imported)
-		// Keep what could not be read as the merged spec has it, so the
-		// entry's override is computed back to what it is.
-		keepUnread(&imported, doc.Resource.Spec, input.Unread)
+		// Against the merged spec, so that the entry's override is computed
+		// back to what it is for what GitHub does not return.
+		keepLocalOnly(&imported, doc.Resource.Spec, input.Unread)
 
 		newOverride := minimalOverride(defaults, imported)
 
@@ -745,6 +763,15 @@ var repositoryFieldDescriptors = []repositoryFieldDescriptor{
 		isSet: func(spec manifest.RepositorySpec) bool { return spec.RulesetsSet },
 	},
 	{
+		prefix: "actions_policies.",
+		key:    "actions_policies",
+		kind:   fieldCollection,
+		valueVal: func(spec manifest.RepositorySpec) any {
+			return spec.ActionsPolicies
+		},
+		isSet: func(spec manifest.RepositorySpec) bool { return spec.ActionsPoliciesSet },
+	},
+	{
 		prefix: "variables.",
 		key:    "variables",
 		kind:   fieldCollection,
@@ -770,6 +797,15 @@ var repositoryFieldDescriptors = []repositoryFieldDescriptor{
 			return spec.Labels
 		},
 		isSet: func(spec manifest.RepositorySpec) bool { return spec.LabelsSet },
+	},
+	{
+		prefix: "autolinks.",
+		key:    "autolinks",
+		kind:   fieldCollection,
+		valueVal: func(spec manifest.RepositorySpec) any {
+			return spec.Autolinks
+		},
+		isSet: func(spec manifest.RepositorySpec) bool { return spec.AutolinksSet },
 	},
 	{
 		prefix: "milestones.",
@@ -1153,6 +1189,9 @@ func compareSpecs(local, imported manifest.RepositorySpec) []FieldDiff {
 	// Rulesets (Phase 2c)
 	diffs = append(diffs, compareRulesets(local.Rulesets, imported.Rulesets)...)
 
+	// Actions policies
+	diffs = append(diffs, compareActionsPolicies(local.ActionsPolicies, imported.ActionsPolicies)...)
+
 	// Variables (Phase 2d)
 	diffs = append(diffs, compareVariables(local.Variables, imported.Variables)...)
 
@@ -1161,6 +1200,9 @@ func compareSpecs(local, imported manifest.RepositorySpec) []FieldDiff {
 
 	// Labels
 	diffs = append(diffs, compareLabels(local.Labels, imported.Labels)...)
+
+	// Autolinks
+	diffs = append(diffs, compareAutolinks(local.Autolinks, imported.Autolinks)...)
 
 	// Milestones
 	diffs = append(diffs, compareMilestones(local.Milestones, imported.Milestones)...)
@@ -1792,6 +1834,76 @@ func compareLabels(local, imported []manifest.Label) []FieldDiff {
 	return diffs
 }
 
+// autolinkVal is an autolink as import compares it: is_alphanumeric left
+// out is GitHub's default, true.
+type autolinkVal struct {
+	KeyPrefix, URLTemplate string
+	Alphanumeric           bool
+}
+
+func toAutolinkVal(a manifest.Autolink) autolinkVal {
+	return autolinkVal{KeyPrefix: a.KeyPrefix, URLTemplate: a.URLTemplate, Alphanumeric: a.IsAlphanumeric == nil || *a.IsAlphanumeric}
+}
+
+func (v autolinkVal) summary() string {
+	if !v.Alphanumeric {
+		return v.URLTemplate + " (numeric)"
+	}
+	return v.URLTemplate
+}
+
+// compareAutolinks compares autolinks keyed by lowercase prefix, as GitHub
+// matches them; a difference only in case is a change of that autolink.
+func compareAutolinks(local, imported []manifest.Autolink) []FieldDiff {
+	localMap := make(map[string]autolinkVal, len(local))
+	for _, a := range local {
+		localMap[strings.ToLower(a.KeyPrefix)] = toAutolinkVal(a)
+	}
+	var diffs []FieldDiff
+	seen := make(map[string]bool, len(imported))
+	for _, a := range imported {
+		key := strings.ToLower(a.KeyPrefix)
+		seen[key] = true
+		iv := toAutolinkVal(a)
+		lv, exists := localMap[key]
+		if exists && lv == iv {
+			continue
+		}
+		var old any
+		newVal := iv.summary()
+		if exists {
+			old = lv.summary()
+			if lv.KeyPrefix != iv.KeyPrefix {
+				old = lv.KeyPrefix + " " + lv.summary()
+				newVal = iv.KeyPrefix + " " + newVal
+			}
+		}
+		diffs = append(diffs, FieldDiff{Field: "autolinks." + iv.KeyPrefix, Old: old, New: newVal})
+	}
+	for _, a := range local {
+		if !seen[strings.ToLower(a.KeyPrefix)] {
+			diffs = append(diffs, FieldDiff{Field: "autolinks." + a.KeyPrefix, Old: toAutolinkVal(a).summary(), New: nil})
+		}
+	}
+	return diffs
+}
+
+// minimalAutolinks returns the imported autolinks that are not in defaults
+// as they are, keyed by lowercase prefix as RepositorySet merges them.
+func minimalAutolinks(defaults, imported []manifest.Autolink) []manifest.Autolink {
+	defaultMap := make(map[string]autolinkVal, len(defaults))
+	for _, a := range defaults {
+		defaultMap[strings.ToLower(a.KeyPrefix)] = toAutolinkVal(a)
+	}
+	var result []manifest.Autolink
+	for _, a := range imported {
+		if dv, ok := defaultMap[strings.ToLower(a.KeyPrefix)]; !ok || dv != toAutolinkVal(a) {
+			result = append(result, a)
+		}
+	}
+	return result
+}
+
 func formatLabelSummary(color, description string) string {
 	if description != "" {
 		return fmt.Sprintf("#%s %q", color, description)
@@ -1957,6 +2069,9 @@ func minimalOverride(defaults, imported manifest.RepositorySpec) manifest.Reposi
 	// Rulesets: only include rulesets that differ from or are absent in defaults.
 	override.Rulesets = minimalRulesets(defaults.Rulesets, imported.Rulesets)
 
+	// Actions policies: only the policies that differ from or are absent in defaults.
+	override.ActionsPolicies = minimalActionsPolicies(defaults.ActionsPolicies, imported.ActionsPolicies)
+
 	// Actions: key-level comparison (matches mergeActions behavior).
 	override.Actions = minimalActions(defaults.Actions, imported.Actions)
 
@@ -1967,6 +2082,9 @@ func minimalOverride(defaults, imported manifest.RepositorySpec) manifest.Reposi
 
 	// Labels: only include labels that differ from or are absent in defaults.
 	override.Labels = minimalLabels(defaults.Labels, imported.Labels)
+
+	// Autolinks: only the ones that differ from or are absent in defaults.
+	override.Autolinks = minimalAutolinks(defaults.Autolinks, imported.Autolinks)
 
 	// Environments: only the ones and the fields that differ from defaults.
 	override.Environments = minimalEnvironments(defaults.Environments, imported.Environments)
@@ -2000,11 +2118,17 @@ func minimalOverride(defaults, imported manifest.RepositorySpec) manifest.Reposi
 	if len(defaults.Rulesets) > 0 && len(imported.Rulesets) == 0 {
 		override.Rulesets, override.RulesetsSet = []manifest.Ruleset{}, true
 	}
+	if len(defaults.ActionsPolicies) > 0 && len(imported.ActionsPolicies) == 0 {
+		override.ActionsPolicies, override.ActionsPoliciesSet = []manifest.ActionsPolicy{}, true
+	}
 	if len(defaults.Variables) > 0 && len(imported.Variables) == 0 {
 		override.Variables, override.VariablesSet = []manifest.Variable{}, true
 	}
 	if len(defaults.Labels) > 0 && len(imported.Labels) == 0 {
 		override.Labels, override.LabelsSet = []manifest.Label{}, true
+	}
+	if len(defaults.Autolinks) > 0 && len(imported.Autolinks) == 0 {
+		override.Autolinks, override.AutolinksSet = []manifest.Autolink{}, true
 	}
 	if len(defaults.Milestones) > 0 && len(imported.Milestones) == 0 {
 		override.Milestones, override.MilestonesSet = []manifest.Milestone{}, true
@@ -2028,8 +2152,10 @@ func emptyOverrideDiffs(entry, override manifest.RepositorySpec) []FieldDiff {
 	add("topics", entry.TopicsSet, override.TopicsSet, len(override.Topics))
 	add("branch_protection", entry.BranchProtectionSet, override.BranchProtectionSet, len(override.BranchProtection))
 	add("rulesets", entry.RulesetsSet, override.RulesetsSet, len(override.Rulesets))
+	add("actions_policies", entry.ActionsPoliciesSet, override.ActionsPoliciesSet, len(override.ActionsPolicies))
 	add("variables", entry.VariablesSet, override.VariablesSet, len(override.Variables))
 	add("labels", entry.LabelsSet, override.LabelsSet, len(override.Labels))
+	add("autolinks", entry.AutolinksSet, override.AutolinksSet, len(override.Autolinks))
 	add("milestones", entry.MilestonesSet, override.MilestonesSet, len(override.Milestones))
 	add("environments", entry.EnvironmentsSet, override.EnvironmentsSet, len(override.Environments))
 	return diffs
@@ -2075,10 +2201,17 @@ func missingDefaultsWarnings(defaults, imported manifest.RepositorySpec) []RepoW
 	check("rulesets",
 		keys(len(defaults.Rulesets), func(i int) string { return defaults.Rulesets[i].Name }),
 		keys(len(imported.Rulesets), func(i int) string { return imported.Rulesets[i].Name }))
+	check("actions_policies",
+		keys(len(defaults.ActionsPolicies), func(i int) string { return defaults.ActionsPolicies[i].Name }),
+		keys(len(imported.ActionsPolicies), func(i int) string { return imported.ActionsPolicies[i].Name }))
 	check("variables",
 		keys(len(defaults.Variables), func(i int) string { return defaults.Variables[i].Name }),
 		keys(len(imported.Variables), func(i int) string { return imported.Variables[i].Name }))
-	// Environment and label names are matched ignoring case, as GitHub does.
+	// Environment and label names and autolink prefixes are matched ignoring
+	// case, as GitHub does.
+	check("autolinks",
+		keys(len(defaults.Autolinks), func(i int) string { return strings.ToLower(defaults.Autolinks[i].KeyPrefix) }),
+		keys(len(imported.Autolinks), func(i int) string { return strings.ToLower(imported.Autolinks[i].KeyPrefix) }))
 	check("environments",
 		keys(len(defaults.Environments), func(i int) string { return strings.ToLower(defaults.Environments[i].Name) }),
 		keys(len(imported.Environments), func(i int) string { return strings.ToLower(imported.Environments[i].Name) }))

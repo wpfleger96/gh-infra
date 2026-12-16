@@ -10,7 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/goccy/go-yaml"
+	"github.com/babarot/go-yaml/v2"
 )
 
 // ParsePath parses a file or directory and returns all Repository resources.
@@ -235,6 +235,21 @@ func parseDocument(data []byte, path string, docNum int, opt ParseOptions) (*Par
 		}
 	}
 
+	var target any
+	switch doc.Kind {
+	case KindRepository:
+		target = new(Repository)
+	case KindRepositorySet:
+		target = new(RepositorySet)
+	case KindFile:
+		target = new(File)
+	case KindFileSet:
+		target = new(FileSet)
+	}
+	if target != nil {
+		result.Warnings = append(result.Warnings, unquotedScalarWarnings(data, path, target)...)
+	}
+
 	return result, nil
 }
 
@@ -265,13 +280,20 @@ func parseRepositorySet(data []byte, path string, docIndex int) ([]*Repository, 
 
 	// Check label names before merging: merging keys labels by lowercase
 	// name, so names differing only in case would be folded silently.
+	// Autolink prefixes are keyed the same way.
 	if set.Defaults != nil {
 		if err := checkLabelNames("defaults.spec.labels", set.Defaults.Spec.Labels); err != nil {
+			return nil, nil, nil, fmt.Errorf("%s: %w", path, err)
+		}
+		if err := checkAutolinks("defaults.spec.autolinks", set.Defaults.Spec.Autolinks); err != nil {
 			return nil, nil, nil, fmt.Errorf("%s: %w", path, err)
 		}
 	}
 	for i := range set.Repositories {
 		if err := checkLabelNames(set.Repositories[i].Name+": spec.labels", set.Repositories[i].Spec.Labels); err != nil {
+			return nil, nil, nil, fmt.Errorf("%s: %w", path, err)
+		}
+		if err := checkAutolinks(set.Repositories[i].Name+": spec.autolinks", set.Repositories[i].Spec.Autolinks); err != nil {
 			return nil, nil, nil, fmt.Errorf("%s: %w", path, err)
 		}
 	}
@@ -443,6 +465,8 @@ func emptyOverrideWarnings(defaults *RepositorySetDefaults, entry RepositorySpec
 	check("labels", "label", entry.LabelsSet, len(entry.Labels), len(defaults.Spec.Labels), LabelsReconcileMode(repo.Reconcile, repo.Spec.LabelSync))
 	check("rulesets", "ruleset", entry.RulesetsSet, len(entry.Rulesets), len(defaults.Spec.Rulesets), RulesetsReconcileMode(repo.Reconcile))
 	check("branch_protection", "branch protection rule", entry.BranchProtectionSet, len(entry.BranchProtection), len(defaults.Spec.BranchProtection), BranchProtectionReconcileMode(repo.Reconcile))
+	check("autolinks", "autolink", entry.AutolinksSet, len(entry.Autolinks), len(defaults.Spec.Autolinks), AutolinksReconcileMode(repo.Reconcile))
+	check("actions_policies", "Actions policy", entry.ActionsPoliciesSet, len(entry.ActionsPolicies), len(defaults.Spec.ActionsPolicies), ActionsPoliciesReconcileMode(repo.Reconcile))
 	return warnings
 }
 
@@ -560,6 +584,10 @@ func mergeSpecs(defaults *RepositorySetDefaults, override RepositorySpec) Reposi
 		result.Rulesets = mergeOrEmpty(result.Rulesets, override.Rulesets, mergeRulesets)
 		result.RulesetsSet = true
 	}
+	if override.ActionsPoliciesSet {
+		result.ActionsPolicies = mergeOrEmpty(result.ActionsPolicies, override.ActionsPolicies, mergeActionsPolicies)
+		result.ActionsPoliciesSet = true
+	}
 	if override.SecretsSet {
 		result.Secrets = mergeOrEmpty(result.Secrets, override.Secrets, mergeSecrets)
 		result.SecretsSet = true
@@ -567,6 +595,10 @@ func mergeSpecs(defaults *RepositorySetDefaults, override RepositorySpec) Reposi
 	if override.VariablesSet {
 		result.Variables = mergeOrEmpty(result.Variables, override.Variables, mergeVariables)
 		result.VariablesSet = true
+	}
+	if override.AutolinksSet {
+		result.Autolinks = mergeOrEmpty(result.Autolinks, override.Autolinks, mergeAutolinks)
+		result.AutolinksSet = true
 	}
 	if override.LabelsSet {
 		result.Labels = mergeOrEmpty(result.Labels, override.Labels, mergeLabels)
@@ -609,6 +641,12 @@ func mergeReconcile(defaults *RepositorySetDefaults, override *RepositoryReconci
 	}
 	if override.Rulesets != nil {
 		result.Rulesets = override.Rulesets
+	}
+	if override.ActionsPolicies != nil {
+		result.ActionsPolicies = override.ActionsPolicies
+	}
+	if override.Autolinks != nil {
+		result.Autolinks = override.Autolinks
 	}
 	if override.DeploymentBranchPolicies != nil {
 		result.DeploymentBranchPolicies = override.DeploymentBranchPolicies
@@ -831,6 +869,12 @@ func mergeOrEmpty[T any](base, override []T, merge func(base, override []T) []T)
 	return merge(base, override)
 }
 
+// mergeAutolinks merges two autolink slices by prefix, ignoring case as
+// GitHub does.
+func mergeAutolinks(base, override []Autolink) []Autolink {
+	return mergeByKey(base, override, func(a Autolink) string { return strings.ToLower(a.KeyPrefix) })
+}
+
 // mergeLabels merges two label slices by name, ignoring case as GitHub does.
 // Override labels take precedence (including the casing of the name) for
 // entries with the same name; new labels are appended.
@@ -886,6 +930,13 @@ func mergeBranchProtectionEntry(base, override BranchProtection) BranchProtectio
 // for entries with the same name; new rulesets are appended.
 func mergeRulesets(base, override []Ruleset) []Ruleset {
 	return mergeByKey(base, override, func(rs Ruleset) string { return rs.Name })
+}
+
+// mergeActionsPolicies merges two Actions policy slices by name. Override
+// policies take precedence for entries with the same name; new policies are
+// appended.
+func mergeActionsPolicies(base, override []ActionsPolicy) []ActionsPolicy {
+	return mergeByKey(base, override, func(p ActionsPolicy) string { return p.Name })
 }
 
 // mergeSecrets merges two secret slices by name. Override secrets take precedence

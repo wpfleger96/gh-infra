@@ -31,6 +31,9 @@ type Change struct {
 	// NoCommits is set when the target repository has no commits, so a
 	// pull_request FileSet is pushed to it (see PushToEmpty).
 	NoCommits bool
+	// Archived is set when the target repository is archived, which only
+	// a repository plan that unarchives it lets through (ArchivedErrors).
+	Archived bool
 	// Entry is the path of the manifest file entry that planned this
 	// change: the directory for a file from a directory source, otherwise
 	// Path. EntryIndex orders entries as the manifest lists them, and
@@ -39,6 +42,16 @@ type Change struct {
 	Entry       string
 	EntryIndex  int
 	Description string
+
+	// createOnly is set for a file with reconcile: create_only, which
+	// writes nothing to a file that exists, and createOnlyContent is the
+	// content it creates a missing file with.
+	createOnly        bool
+	createOnlyContent string
+	// movedAway is set for the old path of a file with moved_from: a
+	// delete when it exists, a no-op when it does not. Either way the
+	// FileSet asks for the path to be absent (see Conflicts).
+	movedAway bool
 }
 
 // NoCommitsNote explains why a pull_request FileSet is pushed to a repository.

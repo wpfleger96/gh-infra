@@ -19,6 +19,8 @@ const (
 	ResourceVariable         = "Variable"
 	ResourceRuleset          = "Ruleset"
 	ResourceActions          = "Actions"
+	ResourceActionsPolicy    = "ActionsPolicy"
+	ResourceAutolink         = "Autolink"
 	ResourceLabel            = "Label"
 	ResourceMilestone        = "Milestone"
 	ResourceEnvironment      = "Environment"
@@ -115,6 +117,7 @@ type RepositorySpec struct {
 	Labels              []Label            `yaml:"labels,omitempty"            validate:"unique=name"`
 	LabelSync           *string            `yaml:"label_sync,omitempty"        validate:"omitempty,oneof=additive mirror"`
 	Milestones          []Milestone        `yaml:"milestones,omitempty"        validate:"unique=title"`
+	Autolinks           []Autolink         `yaml:"autolinks,omitempty"`
 	Features            *Features          `yaml:"features,omitempty"`
 	MergeStrategy       *MergeStrategy     `yaml:"merge_strategy,omitempty"`
 	ReleaseImmutability *bool              `yaml:"release_immutability,omitempty"`
@@ -124,9 +127,12 @@ type RepositorySpec struct {
 	Secrets             []Secret           `yaml:"secrets,omitempty"           validate:"unique=name"`
 	Variables           []Variable         `yaml:"variables,omitempty"         validate:"unique=name"`
 	Actions             *Actions           `yaml:"actions,omitempty"`
+	ActionsPolicies     []ActionsPolicy    `yaml:"actions_policies,omitempty"  validate:"unique=name"`
 	Environments        []Environment      `yaml:"environments,omitempty"`
 	Pages               *Pages             `yaml:"pages,omitempty"`
 
+	ActionsPoliciesSet  bool `yaml:"-"`
+	AutolinksSet        bool `yaml:"-"`
 	BranchProtectionSet bool `yaml:"-"`
 	EnvironmentsSet     bool `yaml:"-"`
 	LabelsSet           bool `yaml:"-"`
@@ -141,6 +147,10 @@ type RepositoryReconcile struct {
 	BranchProtection *string `yaml:"branch_protection,omitempty" validate:"omitempty,oneof=additive authoritative"`
 	Labels           *string `yaml:"labels,omitempty"            validate:"omitempty,oneof=additive authoritative"`
 	Rulesets         *string `yaml:"rulesets,omitempty"           validate:"omitempty,oneof=additive authoritative"`
+	// ActionsPolicies applies to the Actions policies of the repository
+	// itself; policies of the organization or the enterprise are not managed.
+	ActionsPolicies *string `yaml:"actions_policies,omitempty" validate:"omitempty,oneof=additive authoritative"`
+	Autolinks       *string `yaml:"autolinks,omitempty"        validate:"omitempty,oneof=additive authoritative"`
 	// DeploymentBranchPolicies applies to the name patterns of each declared
 	// environment that sets custom_branch_policies; spec has no collection of
 	// this name.
@@ -181,6 +191,12 @@ func (s *RepositorySpec) UnmarshalYAML(unmarshal func(any) error) error {
 			return fmt.Errorf("labels must be a sequence; use [] with reconcile.labels=authoritative to delete all labels")
 		}
 	}
+	if v, ok := fields["autolinks"]; ok {
+		s.AutolinksSet = true
+		if v == nil {
+			return fmt.Errorf("autolinks must be a sequence; use [] with reconcile.autolinks=authoritative to delete all autolinks")
+		}
+	}
 	if v, ok := fields["milestones"]; ok {
 		s.MilestonesSet = true
 		if v == nil {
@@ -191,6 +207,12 @@ func (s *RepositorySpec) UnmarshalYAML(unmarshal func(any) error) error {
 		s.RulesetsSet = true
 		if v == nil {
 			return fmt.Errorf("rulesets must be a sequence; use [] with reconcile.rulesets=authoritative to delete all rulesets")
+		}
+	}
+	if v, ok := fields["actions_policies"]; ok {
+		s.ActionsPoliciesSet = true
+		if v == nil {
+			return fmt.Errorf("actions_policies must be a sequence; use [] with reconcile.actions_policies=authoritative to delete all Actions policies")
 		}
 	}
 	if v, ok := fields["secrets"]; ok {
@@ -543,6 +565,11 @@ type RulesetPullRequest struct {
 	RequireCodeOwnerReview         *bool `yaml:"require_code_owner_review,omitempty"`
 	RequireLastPushApproval        *bool `yaml:"require_last_push_approval,omitempty"`
 	RequiredReviewThreadResolution *bool `yaml:"required_review_thread_resolution,omitempty"`
+	// AllowedMergeMethods restricts the merge methods of pull requests to the
+	// target branches. Unlike the other parameters, GitHub does not require
+	// it: left out, a new rule gets every method and an existing rule keeps
+	// its own.
+	AllowedMergeMethods []string `yaml:"allowed_merge_methods,omitempty"`
 
 	Disabled bool `yaml:"-"` // set by `pull_request: false`
 }
@@ -745,6 +772,34 @@ func RulesetsReconcileMode(r *RepositoryReconcile) string {
 		return CollectionReconcileAdditive
 	}
 	return *r.Rulesets
+}
+
+func ActionsPoliciesReconcileMode(r *RepositoryReconcile) string {
+	if r == nil || r.ActionsPolicies == nil {
+		return CollectionReconcileAdditive
+	}
+	return *r.ActionsPolicies
+}
+
+func AutolinksReconcileMode(r *RepositoryReconcile) string {
+	if r == nil || r.Autolinks == nil {
+		return CollectionReconcileAdditive
+	}
+	return *r.Autolinks
+}
+
+// Autolink is an autolink reference: text that starts with KeyPrefix in an
+// issue, pull request or commit links to URLTemplate, with <num> replaced by
+// what follows the prefix. GitHub identifies an autolink by its prefix,
+// compared without case, and has no API to change one: a change deletes it
+// and creates it again.
+type Autolink struct {
+	KeyPrefix   string `yaml:"key_prefix"   validate:"required"`
+	URLTemplate string `yaml:"url_template" validate:"required"`
+	// IsAlphanumeric is whether <num> matches letters and hyphens as well as
+	// digits. Left out, it is not compared, and a new autolink takes
+	// GitHub's default, true.
+	IsAlphanumeric *bool `yaml:"is_alphanumeric,omitempty"`
 }
 
 func DeploymentBranchPoliciesReconcileMode(r *RepositoryReconcile) string {

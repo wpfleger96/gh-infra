@@ -42,7 +42,7 @@ Flags:
 - `-r`, `--repo <owner/repo>`: limit to one repository
 - `--detailed-exitcode`: exit 0 no changes, 1 error, 2 changes (prefer this in CI)
 - `--ci`: deprecated (warns); exits 1 for changes and errors alike, disables colors. Use `--detailed-exitcode`, and `NO_COLOR=1` for plain output
-- `--changed-since <ref>`: only manifests changed since the git ref (merge base to working tree, plus untracked) and File/FileSet docs whose local `source:` files/dirs or `patches:` files changed; no API calls when nothing changed. Needs the ref in the checkout (`fetch-depth: 0` in CI); every path must be inside the git repo; `github://` source changes are not detected. Nothing changed -> exit 0 (also with `--detailed-exitcode`); a bad ref (e.g. an all-zero `github.event.before`) -> exit 1. CI workflows: see the `ci-cd` skill
+- `--changed-since <ref>`: only manifests changed since the git ref (merge base to working tree, plus untracked) and File/FileSet docs whose local `source:` files/dirs or `patches:` files changed; no API calls when nothing changed. Needs the ref in the checkout (`fetch-depth: 0` in CI); every path must be inside the git repo; `github://` source changes are not detected. Unchanged File/FileSet docs writing to a selected doc's repositories are still rendered (no GitHub reads, but their `github://` sources are fetched) to report two FileSets leaving one file different. Nothing changed -> exit 0 (also with `--detailed-exitcode`); a bad ref (e.g. an all-zero `github.event.before`) -> exit 1. CI workflows: see the `ci-cd` skill
 - `--fail-on-unknown`: fail on non-gh-infra YAML kinds instead of skipping
 - `--diff`: print a unified diff for each FileSet file change (up to 500 lines per file; none for deletes)
 - `-o`, `--output json`: print only a JSON document on stdout (summary, changes, warnings, errors); prefer it over parsing text. With `--changed-since` it adds `changed_since: {ref, selected, total}`; `selected: 0` means nothing was planned (not "no changes")
@@ -51,9 +51,10 @@ Flags:
 
 Exit status:
 
-- exits 1 if any repository's current state could not be fetched (e.g. token lacks permissions, or a managed list answers 404), even with no changes; the failed repos are skipped, never planned as creates; an empty, non-authoritative `labels` / `rulesets` / `branch_protection` is not read, so it cannot fail this way
-- an already archived repo with changes (and no `archived: false`) is reported and skipped the same way
-- a repository that does not exist is planned as `+ repository` plus its rulesets, secrets, variables, labels and milestones, applied in one run; branch protection and deleting undeclared default labels are left to the next plan (listed as notes / `warnings`)
+- exits 1 if any repository's current state could not be fetched (e.g. token lacks permissions, or a managed list answers 404), even with no changes; the failed repos are skipped, never planned as creates; an empty, non-authoritative `labels` / `rulesets` / `branch_protection` / `actions_policies` is not read, so it cannot fail this way
+- an already archived repo with changes, FileSet changes included (and no `archived: false`), is reported and skipped the same way
+- a skipped repo is skipped whole: a failure in its Repository or its FileSet plan drops both its settings and its file changes
+- a repository that does not exist is planned as `+ repository` plus its rulesets, Actions policies, secrets, variables, labels, autolinks and milestones, applied in one run, including deleting undeclared default labels under authoritative label reconcile (one `- GitHub's default labels not declared here` change); branch protection is left to the next plan (listed as notes / `warnings`)
 - with `--detailed-exitcode`, exits 2 when changes are detected; an error (1) wins over changes; paths with no manifests also exit 1; an interrupted plan exits 130/143 with or without the flag
 - with the deprecated `--ci`, exits 1 when changes are detected
 

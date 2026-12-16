@@ -4,12 +4,13 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/babarot/gh-infra/internal/manifest"
 
-	"github.com/goccy/go-yaml/parser"
+	"github.com/babarot/go-yaml/v2/parser"
 )
 
 func TestPlanRepository_NoDiff(t *testing.T) {
@@ -2371,5 +2372,188 @@ func TestDiffRepository_EnvironmentsNotRead(t *testing.T) {
 	envs, _ = importedEnvironments(local, manifest.RepositorySpec{EnvironmentsSet: true})
 	if len(envs) != 0 {
 		t.Errorf("environments read as none were kept: %+v", envs)
+	}
+}
+
+// Both kinds keep what GitHub cannot return (secrets, label_sync) as the
+// manifest has it and change only what GitHub returned differently.
+func TestDiff_KeepsLocalOnlyFields(t *testing.T) {
+	tests := []struct {
+		name string
+		yaml string
+		diff func(DiffInput) (RepoResult, error)
+	}{
+		{
+			name: "Repository",
+			yaml: `apiVersion: gh-infra/v1
+kind: Repository
+metadata:
+  name: repo
+  owner: org
+spec:
+  description: old
+  label_sync: mirror
+  secrets:
+    - name: TOKEN
+      value: "${TOKEN}"
+`,
+			diff: DiffRepository,
+		},
+		{
+			name: "RepositorySet",
+			yaml: `apiVersion: gh-infra/v1
+kind: RepositorySet
+metadata:
+  owner: org
+defaults:
+  spec:
+    description: old
+    secrets:
+      - name: SHARED
+        value: "${SHARED}"
+repositories:
+  - name: repo
+    spec:
+      label_sync: mirror
+      secrets:
+        - name: TOKEN
+          value: "${TOKEN}"
+`,
+			diff: DiffRepositorySet,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "repo.yaml")
+			if err := os.WriteFile(path, []byte(tt.yaml), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			parsed, err := manifest.ParseAll(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			imported := &manifest.Repository{Spec: manifest.RepositorySpec{Description: manifest.Ptr("new")}}
+			mb := map[string][]byte{path: []byte(tt.yaml)}
+			rp, err := tt.diff(DiffInput{Repos: parsed.RepositoryDocs, Imported: imported, ManifestBytes: mb})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(rp.Diffs) == 0 {
+				t.Fatal("no diffs; want the description change")
+			}
+			for _, d := range rp.Diffs {
+				if d.Field != "description" {
+					t.Errorf("unexpected diff: %+v", d)
+				}
+			}
+			updated := string(rp.ManifestEdits[path])
+			for _, want := range []string{"description: new", "label_sync: mirror", "name: TOKEN", "${TOKEN}"} {
+				if !strings.Contains(updated, want) {
+					t.Errorf("updated manifest lacks %q:\n%s", want, updated)
+				}
+			}
+		})
+	}
+}
+
+// keepLocalOnly copies every field GitHub cannot return from the manifest
+// into the imported spec. Neither kind writes secrets or label_sync back
+// from it today, so this is checked here rather than through the edited
+// manifest.
+func TestKeepLocalOnly(t *testing.T) {
+	local := manifest.RepositorySpec{
+		LabelSync: manifest.Ptr("mirror"),
+		Secrets:   []manifest.Secret{{Name: "TOKEN", Value: "${TOKEN}"}},
+		Environments: []manifest.Environment{{
+			Name:    "production",
+			Secrets: []manifest.Secret{{Name: "ENV_TOKEN", Value: "${ENV_TOKEN}"}},
+		}},
+	}
+	imported := manifest.RepositorySpec{
+		Description:  manifest.Ptr("new"),
+		Environments: []manifest.Environment{{Name: "production"}},
+	}
+	keepLocalOnly(&imported, local, nil)
+
+	if !reflect.DeepEqual(imported.Secrets, local.Secrets) {
+		t.Errorf("secrets = %+v, want %+v", imported.Secrets, local.Secrets)
+	}
+	if imported.LabelSync == nil || *imported.LabelSync != "mirror" {
+		t.Errorf("label_sync = %v, want mirror", imported.LabelSync)
+	}
+	if len(imported.Environments) != 1 || !reflect.DeepEqual(imported.Environments[0].Secrets, local.Environments[0].Secrets) {
+		t.Errorf("environments = %+v, want the manifest's environment secrets", imported.Environments)
+	}
+	if imported.Description == nil || *imported.Description != "new" {
+		t.Errorf("description = %v, want the imported value", imported.Description)
+	}
+}
+
+// allowed_merge_methods is a set: import keeps the manifest's order when
+// GitHub has the same methods, and writes GitHub's list when they differ.
+func TestDiffRepository_AllowedMergeMethods(t *testing.T) {
+	tests := []struct {
+		name      string
+		imported  []string
+		wantDiff  bool
+		wantInYML string
+	}{
+		{name: "the same order", imported: []string{"squash", "rebase"}},
+		{name: "another order", imported: []string{"rebase", "squash"}},
+		{name: "other methods", imported: []string{"merge"}, wantDiff: true, wantInYML: "- merge"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			yamlData := `apiVersion: gh-infra/v1
+kind: Repository
+metadata:
+  name: test
+  owner: org
+spec:
+  rulesets:
+    - name: main
+      rules:
+        pull_request:
+          required_approving_review_count: 1
+          allowed_merge_methods:
+            - squash
+            - rebase
+`
+			path := filepath.Join(t.TempDir(), "test.yaml")
+			if err := os.WriteFile(path, []byte(yamlData), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			parsed, err := manifest.ParseAll(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			importedRulesets := []manifest.Ruleset{{
+				Name: "main",
+				Rules: manifest.RulesetRules{PullRequest: &manifest.RulesetPullRequest{
+					RequiredApprovingReviewCount: manifest.Ptr(1),
+					AllowedMergeMethods:          tt.imported,
+				}},
+			}}
+			imported := &manifest.Repository{Spec: manifest.RepositorySpec{Rulesets: importedRulesets}}
+			mb := map[string][]byte{path: []byte(yamlData)}
+			rp, err := DiffRepository(DiffInput{Repos: parsed.RepositoryDocs, Imported: imported, ManifestBytes: mb})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := len(rp.Diffs) > 0; got != tt.wantDiff {
+				t.Fatalf("diffs = %+v, want a diff: %v", rp.Diffs, tt.wantDiff)
+			}
+			if tt.wantDiff {
+				if rp.Diffs[0].Field != "rulesets.main.rules.pull_request" {
+					t.Errorf("diff field = %s", rp.Diffs[0].Field)
+				}
+				if updated := string(rp.ManifestEdits[path]); !strings.Contains(updated, tt.wantInYML) || strings.Contains(updated, "- squash") {
+					t.Errorf("updated manifest does not have GitHub's methods:\n%s", updated)
+				}
+			}
+			if !slices.Equal(importedRulesets[0].Rules.PullRequest.AllowedMergeMethods, tt.imported) {
+				t.Error("imported rulesets must not be modified")
+			}
+		})
 	}
 }
